@@ -1,0 +1,21 @@
+{
+  "Author": "manmarurere",
+  "Name": "BreastSquish",
+  "InternalName": "BreastSquish",
+  "AssemblyVersion": "0.1.0.0",
+  "Description": "GPose 撮影向けのリアルタイム胸軟体衝突・へこみプラグインです。自分の太もも・腕・手（5本指）、近くにいる他キャラの手・腕・脚（2人ポーズ）、手動の押し当て玉との接触に合わせて、胸のへこみ・体積保存の盛り上がり・谷間の押し合い・影やツヤ（法線）をリアルタイムに計算します。裸ボディおよび複数パーツ構成の服（標準胸ボーン j_mune_l/r と IVCS 系 iv_c_mune_l/r 両対応）、同じモデルの 2 人並び分離にも対応しています。",
+  "ApplicableVersion": "any",
+  "DalamudApiLevel": 15,
+  "LoadRequiredState": 0,
+  "LoadSync": false,
+  "CanUnloadAsync": false,
+  "LoadPriority": 0,
+  "Punchline": "GPose 向けリアルタイム胸軟体衝突・へこみプラグイン (/bsquish)",
+  "RepoUrl": "https://github.com/manmarurere/BreastSquish",
+  "Tags": [
+    "gpose",
+    "posing",
+    "brio",
+    "screenshot"
+  ]
+}
