@@ -74,7 +74,7 @@
 
 ## 対応ボディ・対応服について
 
-**RueXB 専用ではありません。** モデルを決め打ちせず、装備中の `.mdl` と現在の骨格（`hkaPose`）をその場で読み取る仕組みのため、胸ボーンのウェイトを持つ女性用ボディ・服全般で動作する設計です。
+装備中の `.mdl` と現在の骨格（`hkaPose`）をその場で読み取る仕組みのため、胸ボーンのウェイトを持つ女性用ボディ・服全般で動作する設計です。
 
 - **対応している胸ボーン名**
   - 標準胸ボーン：`j_mune_l` / `j_mune_r`（Bibo+ / TitanFirm / Gen3 / バニラ系 等）
@@ -146,7 +146,7 @@ https://raw.githubusercontent.com/manmarurere/BreastSquish/main/repo.json
 Then search for **BreastSquish** in `/xlplugins`.
 
 ### Supported Bodies & Caveats
-- **Not limited to RueXB**: supports both standard breast bones (`j_mune_l` / `j_mune_r`) and IVCS-style breast bones (`iv_c_mune_l` / `iv_c_mune_r`). *Note: live in-game testing has only been performed on RueXB+ bodies and Rue/YAB outfits; Bibo+, Gen3, and vanilla bodies are untested.*
+- **Supported breast bones**: supports both standard (`j_mune_l` / `j_mune_r`) and IVCS-style (`iv_c_mune_l` / `iv_c_mune_r`) breast bones. *Note: live in-game testing has only been performed on RueXB+ bodies and Rue/YAB outfits; Bibo+, Gen3, and vanilla bodies are untested.*
 - **Client-side only**: visible only on your screen (not synced to other players).
 - **Top slot only**: outfits without breast bone weights (`0` breast vertices) or bras placed on non-top equipment/accessory slots will not deform.
 - **DirectX 11 hook**: uses runtime DX11 vertex buffer swapping; disable if a future game/Dalamud patch causes rendering issues. Use at your own risk.
