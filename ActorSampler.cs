@@ -17,14 +17,17 @@ public sealed unsafe class ActorSampler
     private readonly IDalamudPluginInterface _pi;
     private readonly IDataManager _data;
     private readonly IPluginLog _log;
+    private readonly PbdDeformer _pbd;
 
     // 読み込んだ .mdl パース結果のキャッシュ（パス単位）
     private readonly Dictionary<string, MdlData?> _mdlCache = new(StringComparer.OrdinalIgnoreCase);
 
-    // スケルトンごとの ReferencePose 逆行列キャッシュ
+    // スケルトンごとの ReferencePose 逆行列・親子階層キャッシュ
     private sealed class SkelCache
     {
         public Dictionary<string, int> NameToIdx = new(StringComparer.OrdinalIgnoreCase);
+        public string[] BoneNames = [];
+        public short[] ParentIndices = [];
         public Matrix4x4[] RestModelInv = [];
     }
     private readonly Dictionary<nint, SkelCache> _skelCache = new();
@@ -34,6 +37,7 @@ public sealed unsafe class ActorSampler
         _pi = pi;
         _data = data;
         _log = log;
+        _pbd = new PbdDeformer(pi, data, log);
     }
 
     public void ClearCache()
@@ -123,6 +127,7 @@ public sealed unsafe class ActorSampler
         try
         {
             var parsed = MdlData.Parse(bytes);
+            parsed.SourceRaceCode = PbdDeformer.ExtractRaceCodeFromPath(rawPath);
             _mdlCache[cacheKey] = parsed;
             return parsed;
         }
@@ -169,15 +174,22 @@ public sealed unsafe class ActorSampler
         nint skelPtr = (nint)hsk;
         if (!_skelCache.TryGetValue(skelPtr, out var sc) || sc.RestModelInv.Length != nBones)
         {
-            sc = new SkelCache { RestModelInv = new Matrix4x4[nBones] };
+            sc = new SkelCache
+            {
+                BoneNames = new string[nBones],
+                ParentIndices = new short[nBones],
+                RestModelInv = new Matrix4x4[nBones],
+            };
             var restModel = new Matrix4x4[nBones];
             for (int i = 0; i < nBones; i++)
             {
-                string? bname = hsk->Bones[i].Name.String;
+                string bname = hsk->Bones[i].Name.String ?? "";
+                sc.BoneNames[i] = bname;
                 if (!string.IsNullOrEmpty(bname) && !sc.NameToIdx.ContainsKey(bname))
                     sc.NameToIdx[bname] = i;
                 Matrix4x4 loc = QsToMatrix(hsk->ReferencePose[i]);
                 short parent = hsk->ParentIndices[i];
+                sc.ParentIndices[i] = parent;
                 restModel[i] = (parent >= 0 && parent < i) ? (loc * restModel[parent]) : loc;
                 Matrix4x4.Invert(restModel[i], out sc.RestModelInv[i]);
             }
@@ -195,8 +207,89 @@ public sealed unsafe class ActorSampler
             bonePosModel[i] = new Vector3(mp.Translation.X, mp.Translation.Y, mp.Translation.Z);
         }
 
-        diag = $"OK | bones={nBones}";
+        ushort actorRace = GetActorRaceCode(cb);
+        diag = $"OK | bones={nBones} race=c{actorRace:D4}";
         return true;
+    }
+
+    /// <summary>キャラが実際に使っている骨格の種族コード（例: c0801=ミコッテ女, c1401=アウラ女, c0201=ミドラン女）を取得。</summary>
+    public static ushort GetActorRaceCode(CharacterBase* cb)
+    {
+        if (cb == null) return 0;
+        if (cb->Skeleton != null && cb->Skeleton->PartialSkeletonCount > 0)
+        {
+            var srh = cb->Skeleton->PartialSkeletons[0].SkeletonResourceHandle;
+            if (srh != null)
+            {
+                ushort r = PbdDeformer.ExtractRaceCodeFromPath(ReadStdString(srh->FileName));
+                if (r != 0) return r;
+            }
+        }
+        if (cb->GetModelType() == CharacterBase.ModelType.Human)
+        {
+            var h = (Human*)cb;
+            if (h->RaceSexId != 0) return h->RaceSexId;
+        }
+        return 0;
+    }
+
+    /// <summary>
+    /// 指定 .mdl の作成元種族 (例: c0201) からキャラ実種族 (例: c0801/c1401) への
+    /// human.pbd 種族ボーン補正を乗じた最終スキニング行列配列を返す。
+    /// 同一種族 (例: c0201 → c0201) の場合は追加計算ゼロで baseSkin をそのまま返す。
+    /// </summary>
+    public Matrix4x4[] ApplyPbdForModel(CharacterBase* cb, MdlData? mdl, Matrix4x4[] baseSkin, out string pbdInfo)
+    {
+        pbdInfo = "";
+        if (cb == null || mdl == null || !_pbd.IsLoaded || cb->Skeleton == null || cb->Skeleton->PartialSkeletonCount == 0)
+            return baseSkin;
+
+        ushort toRace = GetActorRaceCode(cb);
+        if (toRace == 0) return baseSkin;
+
+        ushort fromRace = mdl.SourceRaceCode;
+        // Mod ファイル名に cXXXX が含まれない場合（例: ivcs_dwn_gen_c.mdl）は標準ベース (女=0201 / 男=0101) として扱う
+        if (fromRace == 0)
+            fromRace = PbdDeformer.IsFemaleRace(toRace) ? (ushort)201 : (ushort)101;
+
+        if (fromRace == toRace)
+        {
+            pbdInfo = $"c{toRace:D4}(一致)";
+            return baseSkin;
+        }
+
+        var deformMap = _pbd.GetDeformMap(fromRace, toRace);
+        if (deformMap == null || deformMap.Count == 0)
+            return baseSkin;
+
+        var pose = cb->Skeleton->PartialSkeletons[0].GetHavokPose(0);
+        if (pose == null || pose->Skeleton == null) return baseSkin;
+        if (!_skelCache.TryGetValue((nint)pose->Skeleton, out var sc) || sc.BoneNames.Length != baseSkin.Length)
+            return baseSkin;
+
+        var outSkin = new Matrix4x4[baseSkin.Length];
+        for (int i = 0; i < baseSkin.Length; i++)
+        {
+            // カスタム IVCS ボーン（iv_c_mune_l 等）は親ボーン (j_mune_l 等) の PBD 行列を継承
+            Matrix4x4 pbdM = Matrix4x4.Identity;
+            int cur = i;
+            int guard = 0;
+            while (cur >= 0 && cur < sc.BoneNames.Length && guard++ < 16)
+            {
+                if (deformMap.TryGetValue(sc.BoneNames[cur], out var found))
+                {
+                    pbdM = found;
+                    break;
+                }
+                int parent = sc.ParentIndices[cur];
+                if (parent == cur) break;
+                cur = parent;
+            }
+            outSkin[i] = pbdM * baseSkin[i];
+        }
+
+        pbdInfo = $"PBD:c{fromRace:D4}->c{toRace:D4}";
+        return outSkin;
     }
 
     /// <summary>メッシュを指定キャラのスキン行列＋追加変換行列 (toTargetLocal) でスキニングする。</summary>
@@ -248,7 +341,8 @@ public sealed unsafe class ActorSampler
         MdlData.MeshInfo? preSkinnedMesh,
         Vector3[]? preSkinnedPos,
         Dictionary<string, int> nameToIdx,
-        Matrix4x4[] skinAll,
+        Matrix4x4[] skinTop,
+        Matrix4x4[] skinGlv,
         Vector3[] bonePosModel,
         Matrix4x4 toTargetLocal,
         string prefix)
@@ -256,31 +350,31 @@ public sealed unsafe class ActorSampler
         Vector3 BonePos(string bn) =>
             nameToIdx.TryGetValue(bn, out int i) ? Vector3.Transform(bonePosModel[i], toTargetLocal) : Vector3.Zero;
 
-        var skinnedTop = SkinAllLod0Meshes(topMdl, preSkinnedMesh, preSkinnedPos, nameToIdx, skinAll, toTargetLocal);
+        var skinnedTop = SkinAllLod0Meshes(topMdl, preSkinnedMesh, preSkinnedPos, nameToIdx, skinTop, toTargetLocal);
         var skinnedArm = new List<(MdlData.MeshInfo mesh, Vector3[] pos)>(skinnedTop);
         if (glvMdl != null)
-            skinnedArm.AddRange(SkinAllLod0Meshes(glvMdl, null, null, nameToIdx, skinAll, toTargetLocal));
+            skinnedArm.AddRange(SkinAllLod0Meshes(glvMdl, null, null, nameToIdx, skinGlv, toTargetLocal));
 
         foreach (string side in (string[])["l", "r"])
         {
             if (!nameToIdx.ContainsKey($"j_ude_a_{side}") || !nameToIdx.ContainsKey($"j_ude_b_{side}")) continue;
             var ua = BuildTubePartMulti(
                 skinnedTop,
-                [$"j_ude_a_{side}", $"n_hkata_{side}", $"n_hhiji_{side}"], 0.45f,
+                [$"j_ude_a_{side}", $"n_hkata_{side}", $"n_hhiji_{side}"], 0.35f,
                 BonePos($"j_ude_a_{side}"), BonePos($"j_ude_b_{side}"),
                 $"{prefix}_{side}_upper_arm",
-                maxRayDepth: 0.028f);
+                maxRayDepth: 0.034f);
             if (ua != null) dest.Add(ua);
 
             if (nameToIdx.ContainsKey($"j_te_{side}"))
             {
-                // 前腕は純粋な前腕ボーン (j_ude_b, n_hte) のみ抽出（j_te を混ぜると手のひら幅が混入して極太になる！）
+                // 前腕＋肘（j_te は手のひら幅混入を防ぐため引き続き除外、n_hhiji を含めて曲げた肘の隙間を解消）
                 var fa = BuildTubePartMulti(
                     skinnedArm,
-                    [$"j_ude_b_{side}", $"n_hte_{side}"], 0.40f,
+                    [$"j_ude_b_{side}", $"n_hte_{side}", $"n_hhiji_{side}"], 0.35f,
                     BonePos($"j_ude_b_{side}"), BonePos($"j_te_{side}"),
                     $"{prefix}_{side}_forearm",
-                    maxRayDepth: 0.028f);
+                    maxRayDepth: 0.034f);
                 if (fa != null) dest.Add(fa);
             }
         }
@@ -581,8 +675,8 @@ public sealed unsafe class ActorSampler
         }
         if (pts.Count < 10) return null;
 
-        // 脚(太もも)は楕円・内ももの厚みに合わせるため 75 パーセンタイル、腕は細身維持のため中央値 (50%) を採用
-        float pct = isLeg ? 0.75f : 0.50f;
+        // 脚(太もも)は 75 パーセンタイル、腕・肘は自然な実寸に合う 58 パーセンタイルを採用
+        float pct = isLeg ? 0.75f : 0.58f;
         var segRadius = new float[segBins];
         float globalSum = 0f;
         int globalCnt = 0;

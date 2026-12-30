@@ -14,7 +14,7 @@ namespace BreastSquish;
 /// GPose 用リアルタイム胸軟体衝突プラグイン：
 /// ・裸ボディ（1メッシュ）および服（肌＋服＋装飾の複数サブメッシュ同時変形）に対応
 /// ・自分の太もも・腕・手（5本指）＋近くの他キャラの手・腕・脚（2人ポーズ）に対応
-/// ・VS SRV t0 ボーン行列照合により、同じモデルの2人目キャラ（Brioクローン含む）との連動を分離
+/// ・ModelRenderer::OnRenderMaterial フックにより、同じ裸モデルの2人目キャラとの連動を分離
 /// ・手動押し当て玉（最大2個・3Dワイヤーフレーム可視化）
 /// ・設定の自動保存＋質感プリセット＋直感的な3タブUI
 /// </summary>
@@ -48,7 +48,19 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private string _loadedGlvPath = "";
     private string _loadedDwnPath = "";
     private long _lastEquipCheckTick;
-    private string _loadStatus = "対象キャラを選んで「モデル読込」を押してください";
+    private long _lastGposeCheckTick;
+
+    // UI 言語状態（"auto" は Dalamud 言語に自動追従、ヘッダ右のボタンで 1 クリック切替）
+    private bool _isEn;
+
+    private enum LoadState { Idle, NoCharBase, TopFailed, NoLod0, Loaded }
+    private LoadState _loadState = LoadState.Idle;
+    private string _loadedSrcRaw = "";
+    private string _loadedFailPath = "";
+    private int _loadedTopLayers;
+    private int _loadedMuneVerts;
+    private int _loadedGlvLayers;
+    private int _loadedDwnLayers;
 
     // 他キャラの個別除外セット（デフォルトは近くの他キャラ全員 ON）
     private readonly HashSet<int> _excludedOtherIndices = [];
@@ -71,7 +83,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     // 設定自動保存のデバウンス管理
     private bool _configDirty;
     private long _configDirtySinceMs;
-    private string _saveNotice = "";
+    private DateTime? _lastSavedAt;
 
     // 省負荷用の前回シグネチャ＆作業配列
     private int _lastPoseHash;
@@ -86,8 +98,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
     // 診断表示用
     private float _lastSolveMs;
     private int _lastColliderCount;
-    private string _poseDiag = "未取得";
-    private readonly List<string> _otherActorsSummary = [];
+    private string _poseDiag = "";
+    private string _pbdDiag = "";
+    private readonly List<(int idx, string name, float minHandDist, float distM, int addedParts)> _otherActorsInfo = [];
 
     public Plugin(
         IDalamudPluginInterface pluginInterface,
@@ -118,7 +131,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
         _cmd.AddHandler(CommandName, new CommandInfo(OnCommand)
         {
-            HelpMessage = "胸の衝突へこみ設定ウィンドウを開閉します。",
+            HelpMessage = T("胸の衝突へこみ設定ウィンドウを開閉します。", "Toggle the BreastSquish settings window."),
         });
 
         _pi.UiBuilder.DisableGposeUiHide = true;
@@ -128,8 +141,56 @@ public sealed unsafe class Plugin : IDalamudPlugin
         _framework.Update += OnFrameworkUpdate;
     }
 
+    private string T(string ja, string en) => _isEn ? en : ja;
+
+    private static bool ResolveIsEnglish(string? pref, string? dalamudUiLang)
+    {
+        if (string.Equals(pref, "en", StringComparison.OrdinalIgnoreCase)) return true;
+        if (string.Equals(pref, "ja", StringComparison.OrdinalIgnoreCase)) return false;
+        return !string.IsNullOrEmpty(dalamudUiLang) &&
+               !dalamudUiLang.StartsWith("ja", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private string TranslateSourceTag(string src) => src switch
+    {
+        "実ファイル直読" => T("実ファイル直読", "Direct File"),
+        "キャッシュ" => T("キャッシュ", "Cache"),
+        "バニラ" => T("バニラ", "Vanilla"),
+        "読込失敗" => T("読込失敗", "Load Failed"),
+        _ => src,
+    };
+
+    private string FormatLoadStatus() => _loadState switch
+    {
+        LoadState.Idle => T("対象キャラを選んで「モデル読込」を押してください", "Select an actor and click 'Load Model'."),
+        LoadState.NoCharBase => T("選択中のキャラに CharacterBase がありません。", "Selected actor has no active CharacterBase."),
+        LoadState.TopFailed => T(
+            $"上半身(top) の読み込み失敗: {_loadedFailPath} ({TranslateSourceTag(_loadedSrcRaw)})",
+            $"Failed to load top model: {_loadedFailPath} ({TranslateSourceTag(_loadedSrcRaw)})"),
+        LoadState.NoLod0 => T("LOD 0 に有効なメッシュがありません。", "No valid LOD 0 mesh found."),
+        LoadState.Loaded => _isEn
+            ? $"Loaded ({TranslateSourceTag(_loadedSrcRaw)}) | " +
+              (_loadedTopLayers > 1 ? $"Top({_loadedTopLayers} layers): {_loadedMuneVerts} breast verts" : $"Top: {_loadedMuneVerts} breast verts") +
+              $" | Hands: {(_loadedGlvLayers > 0 ? $"{_loadedGlvLayers}" : "None")} | Legs: {(_loadedDwnLayers > 0 ? $"{_loadedDwnLayers}" : "None")}"
+            : $"読込OK ({TranslateSourceTag(_loadedSrcRaw)}) | " +
+              (_loadedTopLayers > 1 ? $"服/胴({_loadedTopLayers}層統合):胸{_loadedMuneVerts}頂点" : $"胴:胸{_loadedMuneVerts}頂点") +
+              $" | 手:{(_loadedGlvLayers > 0 ? $"{_loadedGlvLayers}層" : "なし")} | 脚:{(_loadedDwnLayers > 0 ? $"{_loadedDwnLayers}層" : "なし")}",
+        _ => "",
+    };
+
+    private string FormatHitSummary(string raw) => raw switch
+    {
+        "なし" => T("なし", "None"),
+        "接触なし" => T("接触なし", "No contact"),
+        "強さ 0%" => T("強さ 0%", "Strength 0%"),
+        "手動玉のみ" => T("手動玉のみ", "Manual sphere only"),
+        "谷間/なし" => T("谷間/なし", "Cleavage / None"),
+        _ => raw,
+    };
+
     private void ApplyConfigToRuntime()
     {
+        _isEn = ResolveIsEnglish(_cfg.UiLanguage, _pi.UiLanguage);
         _params = _cfg.ToSquishParams();
         _otherHands = _cfg.OtherHands;
         _otherArms = _cfg.OtherArms;
@@ -160,7 +221,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         {
             _pi.SavePluginConfig(_cfg);
             _configDirty = false;
-            _saveNotice = $"自動保存済み ({DateTime.Now:HH:mm:ss})";
+            _lastSavedAt = DateTime.Now;
         }
         catch (Exception ex)
         {
@@ -169,6 +230,57 @@ public sealed unsafe class Plugin : IDalamudPlugin
     }
 
     private void OnCommand(string command, string args) => _windowOpen = !_windowOpen;
+
+    private void AutoSyncGposeTarget()
+    {
+        int firstGposeIdx = -1;
+        for (int i = 200; i < _objects.Length; i++)
+        {
+            if (GetCharacterBase(i) != null)
+            {
+                firstGposeIdx = i;
+                break;
+            }
+        }
+
+        int nextIdx = _selectedObjIndex;
+        if (firstGposeIdx >= 200)
+        {
+            // GPose 中なのに通常画面のキャラ (<200) のまま、または選択中 GPose キャラが消えた場合は GPose キャラへ自動切替
+            if (_selectedObjIndex < 200 || GetCharacterBase(_selectedObjIndex) == null)
+            {
+                string prevName = (_selectedObjIndex >= 0 && _selectedObjIndex < _objects.Length)
+                    ? (_objects[_selectedObjIndex]?.Name.TextValue ?? "")
+                    : "";
+                int matched = firstGposeIdx;
+                if (!string.IsNullOrEmpty(prevName))
+                {
+                    for (int i = 200; i < _objects.Length; i++)
+                    {
+                        if (GetCharacterBase(i) == null) continue;
+                        if (string.Equals(_objects[i]?.Name.TextValue, prevName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            matched = i;
+                            break;
+                        }
+                    }
+                }
+                nextIdx = matched;
+            }
+        }
+        else if (_selectedObjIndex >= 200)
+        {
+            // GPose を抜けたら通常画面の自分 [0] へ戻す
+            nextIdx = GetCharacterBase(0) != null ? 0 : -1;
+        }
+
+        if (nextIdx != _selectedObjIndex)
+        {
+            _selectedObjIndex = nextIdx;
+            if (_topMdl != null && _selectedObjIndex >= 0)
+                LoadTargetModels(preserveEnable: true);
+        }
+    }
 
     private CharacterBase* GetCharacterBase(int idx)
     {
@@ -200,7 +312,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         var cb = GetCharacterBase(_selectedObjIndex);
         if (cb == null)
         {
-            _loadStatus = "選択中のキャラに CharacterBase がありません。";
+            _loadState = LoadState.NoCharBase;
             return;
         }
 
@@ -208,14 +320,16 @@ public sealed unsafe class Plugin : IDalamudPlugin
         var topMdl = _sampler.GetSlotMdl(cb, _selectedObjIndex, _targetSlot, out string topPath, out string topSrc);
         if (topMdl == null)
         {
-            _loadStatus = $"上半身(top) の読み込み失敗: {topPath} ({topSrc})";
+            _loadState = LoadState.TopFailed;
+            _loadedFailPath = topPath;
+            _loadedSrcRaw = topSrc;
             return;
         }
 
         var group = topMdl.BuildBreastTargetGroup();
         if (group == null)
         {
-            _loadStatus = "LOD 0 に有効なメッシュがありません。";
+            _loadState = LoadState.NoLod0;
             return;
         }
 
@@ -234,12 +348,12 @@ public sealed unsafe class Plugin : IDalamudPlugin
         _swapper.SetTargetModel(topMdl, topMdl.Lod0Meshes[0]);
         if (wasEnabled) _enableDeform = true;
 
-        string topKind = group.SourceMeshes.Count > 1
-            ? $"服/胴({group.SourceMeshes.Count}層統合):胸{group.TotalMuneVerts}頂点"
-            : $"胴:胸{group.TotalMuneVerts}頂点";
-        string glvStr = glvMdl != null ? $"手:{glvMdl.Lod0Meshes.Count}層" : "手:なし";
-        string dwnStr = dwnMdl != null ? $"脚:{dwnMdl.Lod0Meshes.Count}層" : "脚:なし";
-        _loadStatus = $"読込OK ({topSrc}) | {topKind} | {glvStr} | {dwnStr}";
+        _loadedSrcRaw = topSrc;
+        _loadedTopLayers = group.SourceMeshes.Count;
+        _loadedMuneVerts = group.TotalMuneVerts;
+        _loadedGlvLayers = glvMdl?.Lod0Meshes.Count ?? 0;
+        _loadedDwnLayers = dwnMdl?.Lod0Meshes.Count ?? 0;
+        _loadState = LoadState.Loaded;
     }
 
     private void OnFrameworkUpdate(IFramework fw)
@@ -247,6 +361,14 @@ public sealed unsafe class Plugin : IDalamudPlugin
         // 設定変更から 0.6 秒操作が止まったら自動で JSON 保存
         if (_configDirty && Environment.TickCount64 - _configDirtySinceMs >= 600)
             SaveConfigNow();
+
+        // GPose の出入りを自動検知して [0] ⇔ [GPose][201] を自動で切り替える
+        long nowTick = Environment.TickCount64;
+        if (nowTick - _lastGposeCheckTick >= 250)
+        {
+            _lastGposeCheckTick = nowTick;
+            AutoSyncGposeTarget();
+        }
 
         if (_topMdl == null || _breastGroup == null)
         {
@@ -264,7 +386,6 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
 
         // 着替え自動検知（0.5秒ごとに胴・手・脚のモデルパス変化をチェックし、変わっていたら ON のまま自動再読込！）
-        long nowTick = Environment.TickCount64;
         if (nowTick - _lastEquipCheckTick >= 500)
         {
             _lastEquipCheckTick = nowTick;
@@ -300,8 +421,12 @@ public sealed unsafe class Plugin : IDalamudPlugin
             return;
         }
 
+        // 種族ボーン補正 (human.pbd) を適用した top 用スキニング行列を作成（ミコッテ/アウラ/ヴィエラ等で c0201 モデルを 0.0mm 誤差で一致させる）
+        var skinTop = _sampler.ApplyPbdForModel(cb, _topMdl, skinAll, out string pbdTopInfo);
+        _pbdDiag = pbdTopInfo;
+
         // 2人同一モデル分離用：対象キャラと他キャラのボーン行列スナップショットを毎フレーム更新（0.02ms）
-        UpdateSwapperJointSnapshot(targetWorld, nameToIdx, skinAll);
+        UpdateSwapperJointSnapshot(targetWorld, nameToIdx, skinTop);
 
         if (!_autoUpdate && !_forceRecompute) return;
 
@@ -366,7 +491,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         if (_outVb.Length != _topMdl.Lod0Vb.Length)
             _outVb = new byte[_topMdl.Lod0Vb.Length];
 
-        // 3) 対象キャラの胸を持つ全サブメッシュ（裸なら1層、服なら肌＋服＋装飾すべて）を現在ポーズへスキニング
+        // 3) 対象キャラの胸を持つ全サブメッシュ（裸なら1層、服なら肌＋服＋装飾すべて）を現在ポーズへスキニング（PBD 適用済み）
         MdlData.MeshInfo? singlePreMesh = null;
         Vector3[]? singlePrePos = null;
         for (int s = 0; s < _breastGroup.SourceMeshes.Count; s++)
@@ -374,7 +499,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             var sm = _breastGroup.SourceMeshes[s];
             int vStart = _breastGroup.VertStarts[s];
             var tmpSkin = new Matrix4x4[sm.VCount];
-            var tmpPos = ActorSampler.SkinMeshToSpace(sm, nameToIdx, skinAll, Matrix4x4.Identity, tmpSkin);
+            var tmpPos = ActorSampler.SkinMeshToSpace(sm, nameToIdx, skinTop, Matrix4x4.Identity, tmpSkin);
             Array.Copy(tmpPos, 0, _curCombinedPos, vStart, sm.VCount);
             Array.Copy(tmpSkin, 0, _vertSkin, vStart, sm.VCount);
             if (_breastGroup.SourceMeshes.Count == 1)
@@ -400,18 +525,20 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
         var (breastSurfPos, breastSurfNrm) = BuildBreastSurfaceFrame(combined, _curCombinedPos);
 
-        // 4) コライダー群を構築（自分の体の全サブメッシュ ＋ 他キャラの手・腕・脚の全サブメッシュ）
+        // 4) コライダー群を構築（自分の体の全サブメッシュ ＋ 他キャラの手・腕・脚の全サブメッシュ、全スロット PBD 補正済み）
         var colliders = new List<ColliderPart>(16);
+        var skinGlv = _selfGlvMdl != null ? _sampler.ApplyPbdForModel(cb, _selfGlvMdl, skinAll, out _) : skinTop;
+        var skinDwn = _selfDwnMdl != null ? _sampler.ApplyPbdForModel(cb, _selfDwnMdl, skinAll, out _) : skinTop;
 
         if (_params.CollideSelfArms)
-            ActorSampler.AppendArmColliders(colliders, _topMdl, _selfGlvMdl, singlePreMesh, singlePrePos, nameToIdx, skinAll, bonePosModel, Matrix4x4.Identity, "self");
+            ActorSampler.AppendArmColliders(colliders, _topMdl, _selfGlvMdl, singlePreMesh, singlePrePos, nameToIdx, skinTop, skinGlv, bonePosModel, Matrix4x4.Identity, "self");
         if (_params.CollideSelfLegs && _selfDwnMdl != null)
-            ActorSampler.AppendLegColliders(colliders, _selfDwnMdl, nameToIdx, skinAll, bonePosModel, Matrix4x4.Identity, "self");
+            ActorSampler.AppendLegColliders(colliders, _selfDwnMdl, nameToIdx, skinDwn, bonePosModel, Matrix4x4.Identity, "self");
         if (_params.CollideSelfHands && _selfGlvMdl != null)
-            ActorSampler.AppendHandColliders(colliders, _selfGlvMdl, nameToIdx, skinAll, bonePosModel, Matrix4x4.Identity, breastSurfPos, breastSurfNrm, chestCenter, muneForward, "self", out _);
+            ActorSampler.AppendHandColliders(colliders, _selfGlvMdl, nameToIdx, skinGlv, bonePosModel, Matrix4x4.Identity, breastSurfPos, breastSurfNrm, chestCenter, muneForward, "self", out _);
 
         // 他キャラ（2人ポーズ等の手・腕・脚）
-        _otherActorsSummary.Clear();
+        _otherActorsInfo.Clear();
         if (_params.CollideOtherActors)
         {
             foreach (var (oIdx, oName, oCbPtr, oWorld, distM) in nearbyOthers)
@@ -425,13 +552,17 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 float minHandDist = float.MaxValue;
 
                 MdlData? oGlvCached = null;
+                Matrix4x4[] oSkinGlv = oSkin;
                 if (_otherHands || _otherArms)
+                {
                     oGlvCached = _sampler.GetSlotMdl(oCb, oIdx, 2, out _, out _);
+                    if (oGlvCached != null) oSkinGlv = _sampler.ApplyPbdForModel(oCb, oGlvCached, oSkin, out _);
+                }
 
                 if (_otherHands && oGlvCached != null)
                 {
                     int before = colliders.Count;
-                    ActorSampler.AppendHandColliders(colliders, oGlvCached, oN2I, oSkin, oBonePos, toTarget, breastSurfPos, breastSurfNrm, chestCenter, muneForward, $"o{oIdx}", out minHandDist);
+                    ActorSampler.AppendHandColliders(colliders, oGlvCached, oN2I, oSkinGlv, oBonePos, toTarget, breastSurfPos, breastSurfNrm, chestCenter, muneForward, $"o{oIdx}", out minHandDist);
                     addedParts += colliders.Count - before;
                 }
                 if (_otherArms)
@@ -439,8 +570,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
                     var oTop = _sampler.GetSlotMdl(oCb, oIdx, 1, out _, out _);
                     if (oTop != null)
                     {
+                        var oSkinTop = _sampler.ApplyPbdForModel(oCb, oTop, oSkin, out _);
                         int before = colliders.Count;
-                        ActorSampler.AppendArmColliders(colliders, oTop, oGlvCached, null, null, oN2I, oSkin, oBonePos, toTarget, $"o{oIdx}");
+                        ActorSampler.AppendArmColliders(colliders, oTop, oGlvCached, null, null, oN2I, oSkinTop, oSkinGlv, oBonePos, toTarget, $"o{oIdx}");
                         addedParts += colliders.Count - before;
                     }
                 }
@@ -449,14 +581,14 @@ public sealed unsafe class Plugin : IDalamudPlugin
                     var oDwn = _sampler.GetSlotMdl(oCb, oIdx, 3, out _, out _);
                     if (oDwn != null)
                     {
+                        var oSkinDwn = _sampler.ApplyPbdForModel(oCb, oDwn, oSkin, out _);
                         int before = colliders.Count;
-                        ActorSampler.AppendLegColliders(colliders, oDwn, oN2I, oSkin, oBonePos, toTarget, $"o{oIdx}");
+                        ActorSampler.AppendLegColliders(colliders, oDwn, oN2I, oSkinDwn, oBonePos, toTarget, $"o{oIdx}");
                         addedParts += colliders.Count - before;
                     }
                 }
 
-                string hDistStr = minHandDist < 10f ? $"手距離:{minHandDist * 100f:F1}cm" : $"距離:{distM * 100f:F0}cm";
-                _otherActorsSummary.Add($"[{oIdx}] {oName} ({hDistStr}, 判定部位:{addedParts})");
+                _otherActorsInfo.Add((oIdx, oName, minHandDist, distM, addedParts));
             }
         }
         _lastColliders = colliders;
@@ -493,14 +625,22 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
                     if (_params.RecalcNormals && nrmBase >= 0)
                     {
-                        var sk = _vertSkin[ci];
-                        var n = _defNrm[ci];
-                        var nr = new Vector3(
-                            n.X * sk.M11 + n.Y * sk.M12 + n.Z * sk.M13,
-                            n.X * sk.M21 + n.Y * sk.M22 + n.Z * sk.M23,
-                            n.X * sk.M31 + n.Y * sk.M32 + n.Z * sk.M33);
-                        Vector3 finalN = nr.LengthSquared() > 1e-8f ? Vector3.Normalize(nr) : sm.RestNrm[i];
-                        MdlData.WriteVec3(_outVb, nrmBase + i * nrmStride, nrmType, finalN);
+                        float dispLen = Vector3.Distance(_defPos[ci], _curCombinedPos[ci]);
+                        if (dispLen > 0.0004f)
+                        {
+                            var sk = _vertSkin[ci];
+                            var n = _defNrm[ci];
+                            var nr = new Vector3(
+                                n.X * sk.M11 + n.Y * sk.M12 + n.Z * sk.M13,
+                                n.X * sk.M21 + n.Y * sk.M22 + n.Z * sk.M23,
+                                n.X * sk.M31 + n.Y * sk.M32 + n.Z * sk.M33);
+                            Vector3 calcN = nr.LengthSquared() > 1e-8f ? Vector3.Normalize(nr) : sm.RestNrm[i];
+                            float t = Math.Clamp((dispLen - 0.0004f) / 0.0036f, 0f, 1f);
+                            t = t * t * (3f - 2f * t);
+                            Vector3 blended = Vector3.Lerp(sm.RestNrm[i], calcN, t);
+                            Vector3 finalN = blended.LengthSquared() > 1e-8f ? Vector3.Normalize(blended) : sm.RestNrm[i];
+                            MdlData.WriteVec3(_outVb, nrmBase + i * nrmStride, nrmType, finalN);
+                        }
                     }
                 }
             }
@@ -543,7 +683,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
             var ocb = GetCharacterBase(i);
             if (ocb == null) continue;
             if (!_sampler.SamplePose(ocb, out var oN2I, out var oSkin, out _, out _)) continue;
-            otherPoses.Add((oN2I, oSkin, ActorSampler.GetWorldMatrix(ocb)));
+            var oSkinPbd = _sampler.ApplyPbdForModel(ocb, _topMdl, oSkin, out _);
+            otherPoses.Add((oN2I, oSkinPbd, ActorSampler.GetWorldMatrix(ocb)));
         }
 
         static Matrix4x4 GetSkin(Dictionary<string, int> n2i, Matrix4x4[] sk, string bn) =>
@@ -641,8 +782,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
             float dist = Vector3.Distance(rootPos + new Vector3(0f, 1.0f, 0f), chestWorld);
             if (dist > _otherMaxRangeM) continue;
 
-            string nm = _objects[i]?.Name.TextValue ?? "(無名)";
-            if (string.IsNullOrWhiteSpace(nm)) nm = "(無名)";
+            string nm = _objects[i]?.Name.TextValue ?? "";
+            if (string.IsNullOrWhiteSpace(nm)) nm = T("(無名)", "(Unnamed)");
             list.Add((i, nm, (nint)cb, w, dist));
         }
         return list;
@@ -735,7 +876,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         return hc.ToHashCode();
     }
 
-    // ==================== UI 描画（直感的な 3 タブ構成） ====================
+    // ==================== UI 描画（直感的な 3 タブ構成・日英切替対応） ====================
 
     private void DrawUi()
     {
@@ -750,7 +891,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
                     _params.Sphere1.Radius,
                     0xDDFFCC33u,
                     0xFFFFFF66u,
-                    $"玉1 (r={_params.Sphere1.Radius * 100f:F1}cm)");
+                    T($"玉1 (r={_params.Sphere1.Radius * 100f:F1}cm)", $"Sphere 1 (r={_params.Sphere1.Radius * 100f:F1}cm)"));
             }
             if (_params.Sphere2.Enabled)
             {
@@ -760,7 +901,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
                     _params.Sphere2.Radius,
                     0xDDAA66FFu,
                     0xFFCC99FFu,
-                    $"玉2 (r={_params.Sphere2.Radius * 100f:F1}cm)");
+                    T($"玉2 (r={_params.Sphere2.Radius * 100f:F1}cm)", $"Sphere 2 (r={_params.Sphere2.Radius * 100f:F1}cm)"));
             }
         }
 
@@ -769,98 +910,131 @@ public sealed unsafe class Plugin : IDalamudPlugin
         {
             var cols = _lastColliders;
             for (int i = 0; i < cols.Count; i++)
-                _overlay.DrawColliderDebug(_lastTargetWorld, cols[i]);
-            _overlay.DrawMarkerCross(_lastTargetWorld, _solver.LastLeftTipModel, 0xFFFF55FFu, "左胸先端");
-            _overlay.DrawMarkerCross(_lastTargetWorld, _solver.LastRightTipModel, 0xFFFF55FFu, "右胸先端");
+                _overlay.DrawColliderDebug(_lastTargetWorld, cols[i], _params.LegRadiusScale, _params.ArmRadiusScale);
+            _overlay.DrawMarkerCross(_lastTargetWorld, _solver.LastLeftTipModel, 0xFFFF55FFu, T("左胸先端", "L Breast Tip"));
+            _overlay.DrawMarkerCross(_lastTargetWorld, _solver.LastRightTipModel, 0xFFFF55FFu, T("右胸先端", "R Breast Tip"));
         }
 
         if (!_windowOpen) return;
 
-        ImGui.SetNextWindowSize(new Vector2(540, 560), ImGuiCond.FirstUseEver);
-        if (!ImGui.Begin("BreastSquish - GPose 胸へこみ (/bsquish)", ref _windowOpen))
+        ImGui.SetNextWindowSize(new Vector2(560, 570), ImGuiCond.FirstUseEver);
+        string winTitle = T("BreastSquish - GPose 胸へこみ (/bsquish)", "BreastSquish - GPose Breast Squish (/bsquish)") + "###BreastSquishMain";
+        if (!ImGui.Begin(winTitle, ref _windowOpen))
         {
             ImGui.End();
             return;
         }
 
-        // ---- 上部常設バー：状態＆キャラ読込＆メインスイッチ ----
+        // ---- 上部常設バー：状態＆言語切替＆キャラ読込＆メインスイッチ ----
         if (!string.IsNullOrEmpty(_swapper.InitError))
-            ImGui.TextColored(new Vector4(1f, 0.35f, 0.35f, 1f), $"フックエラー: {_swapper.InitError}");
+            ImGui.TextColored(new Vector4(1f, 0.35f, 0.35f, 1f), T($"フックエラー: {_swapper.InitError}", $"Hook Error: {_swapper.InitError}"));
         else
-            ImGui.TextColored(new Vector4(0.45f, 0.95f, 0.6f, 1f), $"フック:有効");
+            ImGui.TextColored(new Vector4(0.45f, 0.95f, 0.6f, 1f), T("フック:有効", "Hook: OK"));
 
         ImGui.SameLine();
         var capCol = _swapper.IsCaptured ? new Vector4(0.45f, 0.95f, 0.6f, 1f) : new Vector4(1f, 0.85f, 0.4f, 1f);
-        ImGui.TextColored(capCol, $"| バッファ:{(_swapper.IsCaptured ? "捕捉済" : "未捕捉")}");
+        ImGui.TextColored(capCol, T(
+            $"| バッファ:{(_swapper.IsCaptured ? "捕捉済" : "未捕捉")}",
+            $"| Buffer: {(_swapper.IsCaptured ? "Ready" : "Waiting")}"));
 
         ImGui.SameLine();
         if (_swapper.IsolateTargetActor)
         {
             string isoTxt = _swapper.IsIsolationActive
-                ? $"| キャラ分離:有効({_swapper.IsolationModeLabel} 除外:{_swapper.IsolatedSkipsPerSec}/s)"
-                : "| キャラ分離:検出中(安全通し)";
+                ? T($"| キャラ分離:有効({_swapper.IsolationModeLabel} 除外:{_swapper.IsolatedSkipsPerSec}/s)",
+                    $"| Isolation: ON ({_swapper.IsolationModeLabel}, skip:{_swapper.IsolatedSkipsPerSec}/s)")
+                : T("| キャラ分離:検出中(安全通し)", "| Isolation: Detecting");
             ImGui.TextColored(new Vector4(0.65f, 0.9f, 1f, 1f), isoTxt);
         }
         else
         {
-            ImGui.TextDisabled("| キャラ分離:OFF");
+            ImGui.TextDisabled(T("| キャラ分離:OFF", "| Isolation: OFF"));
         }
 
-        // 対象キャラ選択（GPose 優先）
-        var actors = new List<(int idx, string label)>();
-        for (int i = 0; i < _objects.Length; i++)
+        // 右端にワンクリックの日英言語切替ボタンを配置
+        string langBtn = _isEn ? "日本語###LangToggle" : "English###LangToggle";
+        string langLabelOnly = _isEn ? "日本語" : "English";
+        float langW = ImGui.CalcTextSize(langLabelOnly).X + ImGui.GetStyle().FramePadding.X * 2f + 4f;
+        ImGui.SameLine();
+        float availAfterIso = ImGui.GetContentRegionAvail().X;
+        if (availAfterIso > langW + 6f)
+            ImGui.SetCursorPosX(ImGui.GetCursorPosX() + availAfterIso - langW);
+        if (ImGui.SmallButton(langBtn))
         {
-            var cb = GetCharacterBase(i);
-            if (cb == null) continue;
-            string nm = _objects[i]?.Name.TextValue ?? "(無名)";
-            if (string.IsNullOrWhiteSpace(nm)) nm = "(無名)";
-            string tag = i >= 200 ? "[GPose] " : (i == 0 ? "[自分] " : "");
+            _isEn = !_isEn;
+            _cfg.UiLanguage = _isEn ? "en" : "ja";
+            SaveConfigNow();
+        }
+        Tooltip(T("Switch UI to English (設定は自動保存されます)", "UIを日本語に切り替える (auto-saved)"));
+
+        // 対象キャラ選択（GPose キャラをリスト最上部に優先表示）
+        var actors = new List<(int idx, string label)>();
+        bool hasGpose = false;
+        string unnamed = T("(無名)", "(Unnamed)");
+        for (int i = 200; i < _objects.Length; i++)
+        {
+            if (GetCharacterBase(i) == null) continue;
+            hasGpose = true;
+            string nm = _objects[i]?.Name.TextValue ?? unnamed;
+            if (string.IsNullOrWhiteSpace(nm)) nm = unnamed;
+            actors.Add((i, $"[GPose] [{i}] {nm}"));
+        }
+        for (int i = 0; i < Math.Min(200, _objects.Length); i++)
+        {
+            if (GetCharacterBase(i) == null) continue;
+            string nm = _objects[i]?.Name.TextValue ?? unnamed;
+            if (string.IsNullOrWhiteSpace(nm)) nm = unnamed;
+            string tag = i == 0
+                ? (hasGpose ? T("[GPose外] ", "[Outside GPose] ") : T("[自分] ", "[Self] "))
+                : "";
             actors.Add((i, $"{tag}[{i}] {nm}"));
         }
         if (_selectedObjIndex < 0 && actors.Count > 0)
-        {
-            var gFirst = actors.FirstOrDefault(a => a.idx >= 200);
-            _selectedObjIndex = gFirst.label != null ? gFirst.idx : actors[0].idx;
-        }
+            _selectedObjIndex = actors[0].idx;
 
-        string preview = actors.FirstOrDefault(a => a.idx == _selectedObjIndex).label ?? "キャラ未選択";
+        string preview = actors.FirstOrDefault(a => a.idx == _selectedObjIndex).label ?? T("キャラ未選択", "No actor selected");
         ImGui.SetNextItemWidth(300f);
         if (ImGui.BeginCombo("##targetActor", preview))
         {
             foreach (var (idx, label) in actors)
             {
                 bool sel = idx == _selectedObjIndex;
-                if (ImGui.Selectable(label, sel))
+                if (ImGui.Selectable(label, sel) && idx != _selectedObjIndex)
+                {
                     _selectedObjIndex = idx;
+                    if (_topMdl != null) LoadTargetModels(preserveEnable: true);
+                }
                 if (sel) ImGui.SetItemDefaultFocus();
             }
             ImGui.EndCombo();
         }
         ImGui.SameLine();
-        if (ImGui.Button("モデル読込"))
+        if (ImGui.Button(T("モデル読込", "Load Model") + "###BtnLoad"))
             LoadTargetModels(preserveEnable: true);
-        Tooltip("裸でも服でもOK。着替え・キャラ切替のあとに押します。");
+        Tooltip(T("裸でも服でもOK。着替え・キャラ切替のあとに押します。", "Works for both naked bodies and outfits. Click after changing actor or outfit."));
         ImGui.SameLine();
-        if (ImGui.Button("リセット"))
+        if (ImGui.Button(T("リセット", "Reset") + "###BtnReset"))
         {
             _enableDeform = false;
             _swapper.ClearTarget();
         }
 
-        ImGui.TextDisabled(_loadStatus);
+        ImGui.TextDisabled(FormatLoadStatus());
 
         ImGui.BeginDisabled(!_swapper.IsCaptured);
-        if (ImGui.Checkbox("胸のへこみ変形を有効にする（OFFで即元に戻る）", ref _enableDeform))
+        if (ImGui.Checkbox(T("胸のへこみ変形を有効にする（OFFで即元に戻る）", "Enable Breast Squish (OFF restores immediately)") + "###ChkEnable", ref _enableDeform))
         {
             if (!_enableDeform) _swapper.SwapEnabled = false;
             else _forceRecompute = true;
         }
         ImGui.SameLine();
-        if (ImGui.Checkbox("自動追従", ref _autoUpdate)) MarkSettingsChanged(recompute: false);
+        if (ImGui.Checkbox(T("自動追従", "Auto-Update") + "###ChkAuto", ref _autoUpdate)) MarkSettingsChanged(recompute: false);
 
-        ImGui.TextDisabled($"計算:{_lastSolveMs:F1}ms | 接触頂点:{_solver.LastContactVerts} | 最大変位:{_solver.LastMaxDispMm:F1}mm");
+        ImGui.TextDisabled(T(
+            $"計算:{_lastSolveMs:F1}ms | 接触頂点:{_solver.LastContactVerts} | 最大変位:{_solver.LastMaxDispMm:F1}mm",
+            $"Calc: {_lastSolveMs:F1}ms | Contacts: {_solver.LastContactVerts} | Max disp: {_solver.LastMaxDispMm:F1}mm"));
         ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(0.75f, 0.92f, 1f, 1f));
-        ImGui.TextWrapped($"接触中: {_solver.LastHitSummary}");
+        ImGui.TextWrapped(T($"接触中: {FormatHitSummary(_solver.LastHitSummary)}", $"Hitting: {FormatHitSummary(_solver.LastHitSummary)}"));
         ImGui.PopStyleColor();
 
         ImGui.Separator();
@@ -868,17 +1042,17 @@ public sealed unsafe class Plugin : IDalamudPlugin
         // ---- 3 タブ構成（迷わない直感操作 ＋ 細かい部位別微調整） ----
         if (ImGui.BeginTabBar("MainTabs"))
         {
-            if (ImGui.BeginTabItem("かんたん調整"))
+            if (ImGui.BeginTabItem(T("かんたん調整", "Simple") + "###TabSimple"))
             {
                 DrawSimpleTab();
                 ImGui.EndTabItem();
             }
-            if (ImGui.BeginTabItem("部位ごとの微調整"))
+            if (ImGui.BeginTabItem(T("部位ごとの微調整", "Per-Part Tuning") + "###TabDetail"))
             {
                 DrawDetailTab();
                 ImGui.EndTabItem();
             }
-            if (ImGui.BeginTabItem("手動の玉（3D可視化）"))
+            if (ImGui.BeginTabItem(T("手動の玉（3D可視化）", "Manual Spheres (3D)") + "###TabSpheres"))
             {
                 DrawManualSpheresTab();
                 ImGui.EndTabItem();
@@ -889,9 +1063,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
         ImGui.EndDisabled();
 
         ImGui.Separator();
-        string footer = string.IsNullOrEmpty(_saveNotice)
-            ? "※設定は変更すると自動で保存されます（次回起動時もそのまま）"
-            : $"※{_saveNotice}";
+        string footer = _lastSavedAt == null
+            ? T("※設定は変更すると自動で保存されます（次回起動時もそのまま）", "Settings are auto-saved automatically across restarts.")
+            : T($"※自動保存済み ({_lastSavedAt:HH:mm:ss})", $"Auto-saved ({_lastSavedAt:HH:mm:ss})");
         ImGui.TextDisabled(footer);
         ImGui.End();
     }
@@ -899,43 +1073,46 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private void DrawSimpleTab()
     {
         // 1) ワンクリック質感プリセット
-        ImGui.Text("プリセット（ワンクリック切り替え）:");
-        if (ImGui.Button("標準バランス")) { ApplyPresetAndSave(0); }
-        Tooltip("太もも・腕・手すべて自然に動く標準設定");
+        ImGui.Text(T("プリセット（ワンクリック切り替え）:", "Presets (1-Click):"));
+        if (ImGui.Button(T("標準バランス", "Balanced") + "###Pre0")) { ApplyPresetAndSave(0); }
+        Tooltip(T("太もも・腕・手すべて自然に動く標準設定", "Balanced default for thighs, arms, and hands."));
         ImGui.SameLine();
-        if (ImGui.Button("やわらか")) { ApplyPresetAndSave(1); }
-        Tooltip("フチがなだらかで肉がふんわり盛り上がる設定");
+        if (ImGui.Button(T("やわらか", "Soft") + "###Pre1")) { ApplyPresetAndSave(1); }
+        Tooltip(T("フチがなだらかで肉がふんわり盛り上がる設定", "Softer edges with more volume-preserving bulge."));
         ImGui.SameLine();
-        if (ImGui.Button("くっきり")) { ApplyPresetAndSave(2); }
-        Tooltip("指跡や腕の食い込みがはっきり出る設定");
+        if (ImGui.Button(T("くっきり", "Crisp") + "###Pre2")) { ApplyPresetAndSave(2); }
+        Tooltip(T("指跡や腕の食い込みがはっきり出る設定", "Sharper finger marks and deeper arm indentation."));
         ImGui.SameLine();
-        if (ImGui.Button("ひかえめ")) { ApplyPresetAndSave(3); }
-        Tooltip("軽くへこむだけにして崩れを抑える設定");
+        if (ImGui.Button(T("ひかえめ", "Subtle") + "###Pre3")) { ApplyPresetAndSave(3); }
+        Tooltip(T("軽くへこむだけにして崩れを抑える設定", "Gentler indentation to minimize distortion."));
 
         ImGui.Spacing();
         ImGui.Separator();
         ImGui.Spacing();
 
         // 2) 基本の 3 スライダーだけ！
-        ImGui.Text("基本の調整（普段はここだけでOK）");
+        ImGui.Text(T("基本の調整（普段はここだけでOK）", "Basic Controls (Usually All You Need)"));
 
         float strPct = _params.Strength * 100f;
-        if (SliderWithReset("へこみの強さ", ref strPct, 0f, 100f, 85f, "%.0f %%",
-                "全体のへこみ具合を 0〜100% で調整します。強すぎるときはまずここを下げます。"))
+        if (SliderWithReset("strength", T("へこみの強さ", "Squish Strength"), ref strPct, 0f, 100f, 85f, "%.0f %%",
+                T("全体のへこみ具合を 0〜100% で調整します。強すぎるときはまずここを下げます。",
+                  "Overall indentation strength (0-100%). Lower this first if deformation looks too strong.")))
         {
             _params.Strength = strPct * 0.01f;
             MarkSettingsChanged();
         }
 
-        if (SliderWithReset("柔らかさ（くっきり ←→ ふんわり）", ref _params.SmoothSigmaMm, 8.0f, 28.0f, 17.0f, "%.1f mm",
-                "小さいほど指跡・腕跡がくっきり、大きいほどフチがなだらかになります。"))
+        if (SliderWithReset("sigma", T("柔らかさ（くっきり ←→ ふんわり）", "Softness (Crisp <-> Soft)"), ref _params.SmoothSigmaMm, 8.0f, 28.0f, 17.0f, "%.1f mm",
+                T("小さいほど指跡・腕跡がくっきり、大きいほどフチがなだらかになります。",
+                  "Smaller values give sharper finger/arm marks; larger values make smoother, softer curves.")))
         {
             MarkSettingsChanged();
         }
 
         float bulgePct = _params.BulgeRatio * 100f;
-        if (SliderWithReset("肉の盛り上がり", ref bulgePct, 0f, 130f, 80f, "%.0f %%",
-                "押し潰された肉が周囲へ逃げてムニュッと盛り上がる量です。"))
+        if (SliderWithReset("bulge", T("肉の盛り上がり", "Flesh Bulge"), ref bulgePct, 0f, 130f, 80f, "%.0f %%",
+                T("押し潰された肉が周囲へ逃げてムニュッと盛り上がる量です。",
+                  "How much displaced volume bulges outward around the indentation.")))
         {
             _params.BulgeRatio = bulgePct * 0.01f;
             MarkSettingsChanged();
@@ -946,28 +1123,33 @@ public sealed unsafe class Plugin : IDalamudPlugin
         ImGui.Spacing();
 
         // 3) 当たり判定の対象 ON/OFF
-        ImGui.Text("当たり判定の対象");
-        if (ImGui.Checkbox("自分の太もも・脚", ref _params.CollideSelfLegs)) MarkSettingsChanged();
+        ImGui.Text(T("当たり判定の対象", "Collision Targets"));
+        if (ImGui.Checkbox(T("自分の太もも・脚", "Own Thighs/Legs") + "###SelfLegs", ref _params.CollideSelfLegs)) MarkSettingsChanged();
         ImGui.SameLine();
-        if (ImGui.Checkbox("自分の腕", ref _params.CollideSelfArms)) MarkSettingsChanged();
+        if (ImGui.Checkbox(T("自分の腕", "Own Arms") + "###SelfArms", ref _params.CollideSelfArms)) MarkSettingsChanged();
         ImGui.SameLine();
-        if (ImGui.Checkbox("自分の手・5本指", ref _params.CollideSelfHands)) MarkSettingsChanged();
+        if (ImGui.Checkbox(T("自分の手・5本指", "Own Hands/Fingers") + "###SelfHands", ref _params.CollideSelfHands)) MarkSettingsChanged();
 
-        if (ImGui.Checkbox("他キャラの体にも反応する（2人ポーズ対応）", ref _params.CollideOtherActors)) MarkSettingsChanged();
+        if (ImGui.Checkbox(T("他キャラの体にも反応する（2人ポーズ対応）", "Collide with Nearby Actors (2-Person Poses)") + "###OtherAll", ref _params.CollideOtherActors)) MarkSettingsChanged();
         if (_params.CollideOtherActors)
         {
             ImGui.Indent();
-            if (ImGui.Checkbox("他キャラの手・5本指", ref _otherHands)) MarkSettingsChanged();
+            if (ImGui.Checkbox(T("他キャラの手・5本指", "Other Hands/Fingers") + "###OtherHands", ref _otherHands)) MarkSettingsChanged();
             ImGui.SameLine();
-            if (ImGui.Checkbox("他キャラの腕", ref _otherArms)) MarkSettingsChanged();
+            if (ImGui.Checkbox(T("他キャラの腕", "Other Arms") + "###OtherArms", ref _otherArms)) MarkSettingsChanged();
             ImGui.SameLine();
-            if (ImGui.Checkbox("他キャラの脚", ref _otherLegs)) MarkSettingsChanged();
+            if (ImGui.Checkbox(T("他キャラの脚", "Other Legs") + "###OtherLegs", ref _otherLegs)) MarkSettingsChanged();
 
-            if (_otherActorsSummary.Count == 0)
-                ImGui.TextDisabled("近くに検出中の他キャラはいません（2.0m 以内で自動検出）");
+            if (_otherActorsInfo.Count == 0)
+                ImGui.TextDisabled(T("近くに検出中の他キャラはいません（2.0m 以内で自動検出）", "No nearby actors detected (auto-detected within 2.0m)."));
             else
-                foreach (var line in _otherActorsSummary)
+                foreach (var (oIdx, oName, minHandDist, distM, addedParts) in _otherActorsInfo)
+                {
+                    string line = _isEn
+                        ? $"[{oIdx}] {oName} ({(minHandDist < 10f ? $"Hand: {minHandDist * 100f:F1}cm" : $"Dist: {distM * 100f:F0}cm")}, Parts: {addedParts})"
+                        : $"[{oIdx}] {oName} ({(minHandDist < 10f ? $"手距離:{minHandDist * 100f:F1}cm" : $"距離:{distM * 100f:F0}cm")}, 判定部位:{addedParts})";
                     ImGui.TextColored(new Vector4(0.65f, 0.9f, 1f, 1f), $"• {line}");
+                }
             ImGui.Unindent();
         }
 
@@ -977,113 +1159,132 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
         // 4) 2人裸分離＆デバッグ表示
         bool iso = _swapper.IsolateTargetActor;
-        if (ImGui.Checkbox("同じ裸モデルの他キャラと胸を連動させない（2人並び撮影用）", ref iso))
+        if (ImGui.Checkbox(T("同じ裸モデルの他キャラと胸を連動させない（2人並び撮影用）", "Isolate Target Actor (Prevent Identical-Body Sync)") + "###ChkIso", ref iso))
         {
             _swapper.IsolateTargetActor = iso;
             MarkSettingsChanged(recompute: false);
         }
-        Tooltip("2人とも同じ裸モデルを着ているとき、対象キャラの胸だけへこませます。");
+        Tooltip(T("2人とも同じ裸モデルを着ているとき、対象キャラの胸だけへこませます。",
+                  "Deforms only the selected actor even when two characters share the exact same body model."));
 
-        ImGui.Checkbox("確認用の3D判定枠を表示する（撮影時はOFF）", ref _showAutoCollidersDebug);
+        ImGui.Checkbox(T("確認用の3D判定枠を表示する（撮影時はOFF）", "Show 3D Debug Collider Guides (OFF for Screenshots)") + "###ChkDbg", ref _showAutoCollidersDebug);
+        if (_showAutoCollidersDebug && !string.IsNullOrEmpty(_solver.LastArmDiag))
+            ImGui.TextWrapped(T($"腕診断 [{_pbdDiag}]: {_solver.LastArmDiag}", $"Arm Diag [{_pbdDiag}]: {_solver.LastArmDiag}"));
         if (_swapper.IsolateTargetActor && !_swapper.IsIsolationActive && !string.IsNullOrEmpty(_swapper.CbDiag))
         {
-            ImGui.TextWrapped($"CB診断: {_swapper.CbDiag}");
+            ImGui.TextWrapped($"CB Diag: {_swapper.CbDiag}");
         }
     }
 
     private void DrawDetailTab()
     {
-        ImGui.TextDisabled("※スライダーを Ctrl+クリック すると数値を直接手入力できます。右の [戻] で既定値へ戻せます。");
+        ImGui.TextDisabled(T(
+            "※スライダーを Ctrl+クリック すると数値を直接手入力できます。右の [戻] で既定値へ戻せます。",
+            "Tip: Ctrl+Click any slider to type a number directly. Click [Rst] to reset to default."));
         ImGui.Spacing();
 
+        string multFmt = T("%.2f 倍", "%.2fx");
+
         // 太もも・脚
-        ImGui.TextColored(new Vector4(1f, 0.85f, 0.55f, 1f), "太もも・脚");
-        if (SliderWithReset("脚の太さ倍率", ref _params.LegRadiusScale, 0.50f, 1.30f, 1.00f, "%.2f 倍",
-                "太もも・すねの当たり判定の太さです（1.00倍＝見た目の肌そのまま）。"))
+        ImGui.TextColored(new Vector4(1f, 0.85f, 0.55f, 1f), T("太もも・脚", "Thighs & Legs"));
+        if (SliderWithReset("legScale", T("脚の太さ倍率", "Leg Thickness Scale"), ref _params.LegRadiusScale, 0.50f, 1.30f, 1.00f, multFmt,
+                T("太もも・すねの当たり判定の太さです（1.00倍＝見た目の肌そのまま）。",
+                  "Collider thickness for thighs and shins (1.00x = actual mesh surface).")))
             MarkSettingsChanged();
-        if (SliderWithReset("脚の反応しきい値", ref _params.LegMarginMm, -10.0f, 5.0f, 0.5f, "%.1f mm",
-                "プラスにすると早めに反応、マイナスにすると深く食い込んだ時だけ反応します。"))
+        if (SliderWithReset("legMargin", T("脚の反応しきい値", "Leg Contact Threshold"), ref _params.LegMarginMm, -10.0f, 5.0f, 0.5f, "%.1f mm",
+                T("プラスにすると早めに反応、マイナスにすると深く食い込んだ時だけ反応します。",
+                  "Positive reacts earlier; negative reacts only on deeper contact.")))
             MarkSettingsChanged();
 
         ImGui.Separator();
 
         // 腕
-        ImGui.TextColored(new Vector4(1f, 0.85f, 0.55f, 1f), "腕（上腕・前腕）");
-        if (SliderWithReset("腕の太さ倍率", ref _params.ArmRadiusScale, 0.40f, 1.20f, 0.75f, "%.2f 倍",
-                "腕の当たり判定の太さです。腕がえぐれすぎるときは 0.60〜0.75 倍に下げます。"))
+        ImGui.TextColored(new Vector4(1f, 0.85f, 0.55f, 1f), T("腕（上腕・前腕）", "Arms (Upper & Forearm)"));
+        if (SliderWithReset("armScale", T("腕の太さ倍率", "Arm Thickness Scale"), ref _params.ArmRadiusScale, 0.40f, 1.35f, 0.85f, multFmt,
+                T("腕・肘の当たり判定の太さです（0.85倍前後が実寸目安。食い込みすぎるときは下げます）。",
+                  "Collider thickness for arms/elbows (~0.85x matches slim arms; lower if indent is too strong).")))
             MarkSettingsChanged();
-        if (SliderWithReset("腕の反応しきい値", ref _params.ArmMarginMm, -10.0f, 5.0f, 0.0f, "%.1f mm",
-                "マイナスにすると腕がかすっただけでは反応しなくなります。"))
+        if (SliderWithReset("armMargin", T("腕の反応しきい値", "Arm Contact Threshold"), ref _params.ArmMarginMm, -10.0f, 5.0f, 0.0f, "%.1f mm",
+                T("プラスで早めに反応、マイナスにすると深く食い込んだ時だけ反応します。",
+                  "Positive reacts earlier; negative reacts only on deeper contact.")))
             MarkSettingsChanged();
 
         ImGui.Separator();
 
         // 手・5本指（自分＆他キャラ共通）
-        ImGui.TextColored(new Vector4(0.55f, 1f, 0.75f, 1f), "手・5本指（自分・他キャラ共通）");
-        if (SliderWithReset("手の反応の広さ", ref _params.HandRadiusScale, 0.60f, 1.40f, 1.00f, "%.2f 倍",
-                "指や手のひらが胸を押し込む範囲の広さです。小さくすると指跡が細くくっきりします。"))
+        ImGui.TextColored(new Vector4(0.55f, 1f, 0.75f, 1f), T("手・5本指（自分・他キャラ共通）", "Hands & 5 Fingers (Self & Other Actors)"));
+        if (SliderWithReset("handScale", T("手の反応の広さ", "Hand Reach Scale"), ref _params.HandRadiusScale, 0.60f, 1.40f, 1.00f, multFmt,
+                T("指や手のひらが胸を押し込む範囲の広さです。小さくすると指跡が細くくっきりします。",
+                  "Push radius of fingers and palms. Smaller values produce sharper, narrower finger marks.")))
             MarkSettingsChanged();
-        if (SliderWithReset("手の反応しきい値", ref _params.HandMarginMm, -10.0f, 5.0f, 0.8f, "%.1f mm",
-                "マイナスで深く押し当てた時だけ反応、プラスで軽く触れただけで反応します。"))
+        if (SliderWithReset("handMargin", T("手の反応しきい値", "Hand Contact Threshold"), ref _params.HandMarginMm, -10.0f, 5.0f, 0.8f, "%.1f mm",
+                T("マイナスで深く押し当てた時だけ反応、プラスで軽く触れただけで反応します。",
+                  "Negative reacts only when pressed deeply; positive reacts on light touch.")))
             MarkSettingsChanged();
 
         ImGui.Separator();
 
         // 胸全体・質感
-        ImGui.TextColored(new Vector4(0.85f, 0.85f, 1f, 1f), "胸全体・質感");
-        if (SliderWithReset("最大へこみ深さ上限", ref _params.MaxDepthMm, 6.0f, 80.0f, 48.0f, "%.0f mm",
-                "どんなに深く食い込んでも、これ以上はえぐれないようにする上限ストッパーです。"))
+        ImGui.TextColored(new Vector4(0.85f, 0.85f, 1f, 1f), T("胸全体・質感", "Overall Breast & Softness"));
+        if (SliderWithReset("maxDepth", T("最大へこみ深さ上限", "Max Indentation Depth"), ref _params.MaxDepthMm, 6.0f, 80.0f, 48.0f, "%.0f mm",
+                T("どんなに深く食い込んでも、これ以上はえぐれないようにする上限ストッパーです。",
+                  "Soft upper limit on maximum indentation depth to prevent extreme caving.")))
             MarkSettingsChanged();
 
         float clvPct = _params.CleavagePush * 100f;
-        if (SliderWithReset("谷間の押し合い", ref clvPct, 0f, 130f, 85f, "%.0f %%",
-                "外から押されて左右の胸が寄ったとき、貫通せずに谷間で押し合う強さです。"))
+        if (SliderWithReset("cleavage", T("谷間の押し合い", "Cleavage Push"), ref clvPct, 0f, 130f, 85f, "%.0f %%",
+                T("外から押されて左右の胸が寄ったとき、貫通せずに谷間で押し合う強さです。",
+                  "Prevents left and right breasts from clipping into each other when pressed together.")))
         {
             _params.CleavagePush = clvPct * 0.01f;
             MarkSettingsChanged();
         }
 
-        if (ImGui.Checkbox("法線を再計算する（へこみ境目の影・ツヤ補正）", ref _params.RecalcNormals))
+        if (ImGui.Checkbox(T("法線を再計算する（へこみ境目の影・ツヤ補正）", "Recalculate Normals (Shading & Highlights)") + "###ChkNrm", ref _params.RecalcNormals))
             MarkSettingsChanged();
 
         ImGui.Spacing();
-        if (ImGui.Button("すべての調整を標準バランスへ戻す"))
+        if (ImGui.Button(T("すべての調整を標準バランスへ戻す", "Reset All Tuning to Balanced Preset") + "###BtnRstAll"))
             ApplyPresetAndSave(0);
 
         ImGui.Spacing();
-        ImGui.TextDisabled($"診断: {_poseDiag}");
+        string diagText = string.IsNullOrEmpty(_poseDiag) ? T("未取得", "N/A") : _poseDiag;
+        ImGui.TextDisabled(T($"診断: {diagText}", $"Diag: {diagText}"));
         if (!string.IsNullOrEmpty(_swapper.CbDiag))
             ImGui.TextWrapped($"CB: {_swapper.CbDiag}");
     }
 
     private void DrawManualSpheresTab()
     {
-        if (ImGui.Checkbox("衝突判定の玉を3D表示する", ref _showManualSpheres))
+        if (ImGui.Checkbox(T("衝突判定の玉を3D表示する", "Show 3D Sphere Wireframes") + "###ChkShowSp", ref _showManualSpheres))
             MarkSettingsChanged(recompute: false);
         ImGui.SameLine();
-        if (ImGui.Checkbox("小窓を閉じたときは玉も自動で隠す", ref _hideSpheresWhenWindowClosed))
+        if (ImGui.Checkbox(T("小窓を閉じたときは玉も自動で隠す", "Auto-Hide Spheres When Window Closed") + "###ChkHideSp", ref _hideSpheresWhenWindowClosed))
             MarkSettingsChanged(recompute: false);
-        Tooltip("オンにしておくと、撮影前に /bsquish を閉じるだけで3Dの枠線が消えます。");
+        Tooltip(T("オンにしておくと、撮影前に /bsquish を閉じるだけで3Dの枠線が消えます。",
+                  "When enabled, simply closing /bsquish hides all 3D wireframes for clean screenshots."));
 
         ImGui.Separator();
-        DrawManualSphereControls("手動玉 1（水色）", ref _params.Sphere1, 0);
+        DrawManualSphereControls("Sphere1", T("手動玉 1（水色）", "Manual Sphere 1 (Cyan)"), ref _params.Sphere1, 0);
         ImGui.Separator();
-        DrawManualSphereControls("手動玉 2（ピンク）", ref _params.Sphere2, 1);
+        DrawManualSphereControls("Sphere2", T("手動玉 2（ピンク）", "Manual Sphere 2 (Pink)"), ref _params.Sphere2, 1);
     }
 
-    private void DrawManualSphereControls(string label, ref ManualSphereSpec sp, int defaultTarget)
+    private void DrawManualSphereControls(string id, string label, ref ManualSphereSpec sp, int defaultTarget)
     {
-        ImGui.PushID(label);
-        if (ImGui.Checkbox($"{label} を有効にする", ref sp.Enabled)) MarkSettingsChanged();
+        ImGui.PushID(id);
+        if (ImGui.Checkbox(T($"{label} を有効にする", $"Enable {label}") + "###En", ref sp.Enabled)) MarkSettingsChanged();
         if (sp.Enabled)
         {
-            string[] tgts = ["左胸の正面基準", "右胸の正面基準", "両胸の中央基準"];
-            if (ImGui.Combo("基準位置", ref sp.AnchorTarget, tgts, tgts.Length)) MarkSettingsChanged();
-            if (ImGui.SliderFloat("左右 X", ref sp.OffsetX, -0.18f, 0.18f, "%.3f m")) MarkSettingsChanged();
-            if (ImGui.SliderFloat("上下 Y", ref sp.OffsetY, -0.18f, 0.18f, "%.3f m")) MarkSettingsChanged();
-            if (ImGui.SliderFloat("前後 Z（-で奥へ押す）", ref sp.OffsetZ, -0.08f, 0.12f, "%.3f m")) MarkSettingsChanged();
-            if (ImGui.SliderFloat("玉の半径", ref sp.Radius, 0.025f, 0.16f, "%.3f m")) MarkSettingsChanged();
-            if (ImGui.Button("位置リセット"))
+            string[] tgts = _isEn
+                ? ["Left Breast Front", "Right Breast Front", "Chest Center"]
+                : ["左胸の正面基準", "右胸の正面基準", "両胸の中央基準"];
+            if (ImGui.Combo(T("基準位置", "Anchor") + "###Anc", ref sp.AnchorTarget, tgts, tgts.Length)) MarkSettingsChanged();
+            if (ImGui.SliderFloat(T("左右 X", "Left/Right X") + "###X", ref sp.OffsetX, -0.18f, 0.18f, "%.3f m")) MarkSettingsChanged();
+            if (ImGui.SliderFloat(T("上下 Y", "Up/Down Y") + "###Y", ref sp.OffsetY, -0.18f, 0.18f, "%.3f m")) MarkSettingsChanged();
+            if (ImGui.SliderFloat(T("前後 Z（-で奥へ押す）", "Front/Back Z (- pushes in)") + "###Z", ref sp.OffsetZ, -0.08f, 0.12f, "%.3f m")) MarkSettingsChanged();
+            if (ImGui.SliderFloat(T("玉の半径", "Sphere Radius") + "###R", ref sp.Radius, 0.025f, 0.16f, "%.3f m")) MarkSettingsChanged();
+            if (ImGui.Button(T("位置リセット", "Reset Position") + "###Rst"))
             {
                 sp.AnchorTarget = defaultTarget;
                 sp.OffsetX = 0f; sp.OffsetY = 0f; sp.OffsetZ = 0f; sp.Radius = 0.075f;
@@ -1111,7 +1312,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
         SaveConfigNow();
     }
 
-    private static bool SliderWithReset(
+    private bool SliderWithReset(
+        string id,
         string label,
         ref float val,
         float min,
@@ -1121,19 +1323,20 @@ public sealed unsafe class Plugin : IDalamudPlugin
         string tooltip)
     {
         bool changed = false;
-        ImGui.PushID(label);
+        ImGui.PushID(id);
         ImGui.SetNextItemWidth(240f);
-        if (ImGui.SliderFloat(label, ref val, min, max, fmt))
+        if (ImGui.SliderFloat($"{label}###sl", ref val, min, max, fmt))
             changed = true;
         Tooltip(tooltip);
 
         ImGui.SameLine();
-        if (ImGui.SmallButton("戻"))
+        if (ImGui.SmallButton(T("戻", "Rst") + "###rst"))
         {
             val = defaultVal;
             changed = true;
         }
-        Tooltip($"既定値 ({string.Format(fmt.Replace("%.0f", "{0:F0}").Replace("%.1f", "{0:F1}").Replace("%.2f", "{0:F2}").Replace("%%", "%"), defaultVal)}) に戻す");
+        string defStr = string.Format(fmt.Replace("%.0f", "{0:F0}").Replace("%.1f", "{0:F1}").Replace("%.2f", "{0:F2}").Replace("%%", "%"), defaultVal);
+        Tooltip(T($"既定値 ({defStr}) に戻す", $"Reset to default ({defStr})"));
         ImGui.PopID();
         return changed;
     }

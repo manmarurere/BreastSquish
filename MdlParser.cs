@@ -9,6 +9,7 @@ namespace BreastSquish;
 public sealed class MdlData
 {
     public uint Version { get; init; }
+    public ushort SourceRaceCode { get; set; }
     public byte[] Lod0Vb { get; init; } = [];
     public byte[] Lod0Ib { get; init; } = [];
     public List<MeshInfo> Lod0Meshes { get; init; } = [];
@@ -330,8 +331,9 @@ public sealed class MdlData
             for (int ii = 0; ii < rm.icount && ibByteOfs + ii * 2 + 1 < ib.Length; ii++)
                 tris[ii] = BitConverter.ToUInt16(ib, ibByteOfs + ii * 2);
 
-            // UV シーム溶接（位置量子化 0.05mm 単位で高速溶接）
-            var (origToWeld, wCount, wTris) = BuildWeldMap(restPos, tris);
+            // UV シーム溶接（位置量子化 0.05mm 単位＋左右胸ウェイト一致条件付き：
+            // 谷間中央 x=0 で左右胸の別頂点が同座標にある場合に誤溶接されて谷間が飛び出るバグを根絶！）
+            var (origToWeld, wCount, wTris) = BuildWeldMap(restPos, muneL, muneR, tris);
 
             meshes.Add(new MeshInfo
             {
@@ -379,15 +381,27 @@ public sealed class MdlData
         };
     }
 
-    private static (int[] origToWeld, int weldedCount, int[] weldedTris) BuildWeldMap(Vector3[] pos, int[] tris)
+    private static (int[] origToWeld, int weldedCount, int[] weldedTris) BuildWeldMap(
+        Vector3[] pos,
+        float[] muneL,
+        float[] muneR,
+        int[] tris)
     {
-        var map = new Dictionary<(int, int, int), int>(pos.Length);
+        var map = new Dictionary<(int, int, int, int, int, int), int>(pos.Length);
         var origToWeld = new int[pos.Length];
         int next = 0;
         const float inv = 20000f; // 0.05mm 量子化
         for (int i = 0; i < pos.Length; i++)
         {
-            var key = ((int)MathF.Round(pos[i].X * inv), (int)MathF.Round(pos[i].Y * inv), (int)MathF.Round(pos[i].Z * inv));
+            float wl = muneL[i], wr = muneR[i];
+            int sideTag = wl > wr + 0.01f ? 1 : (wr > wl + 0.01f ? 2 : 0);
+            int qWl = (int)MathF.Round(wl * 20f);
+            int qWr = (int)MathF.Round(wr * 20f);
+            var key = (
+                (int)MathF.Round(pos[i].X * inv),
+                (int)MathF.Round(pos[i].Y * inv),
+                (int)MathF.Round(pos[i].Z * inv),
+                sideTag, qWl, qWr);
             if (!map.TryGetValue(key, out int id))
             {
                 id = next++;

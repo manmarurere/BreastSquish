@@ -80,6 +80,7 @@ public sealed class SquishSolver
 {
     private readonly SpatialGridSmoother _smootherL = new();
     private readonly SpatialGridSmoother _smootherR = new();
+    private readonly SpatialGridSmoother _smootherAll = new();
     private readonly SpatialHash3D _hash3D = new(0.050f);
 
     // 使い回しバッファ（溶接頂点数 nw 基準）
@@ -109,6 +110,10 @@ public sealed class SquishSolver
     private float[] _handRadVals = [];
     private Vector3 _curLRoot;
     private Vector3 _curRRoot;
+    private Vector3 _curChestBack;
+    private Vector3 _curMidOrigin;
+    private Vector3 _curMuneLeft = Vector3.UnitX;
+    private Vector3 _curMuneUp = Vector3.UnitY;
     private Vector3 _curMuneFwd = Vector3.UnitZ;
 
     // 公開用の直近計算結果（手動球体の 3D オーバーレイ可視化・診断用）
@@ -119,6 +124,7 @@ public sealed class SquishSolver
     public int LastContactVerts { get; private set; }
     public float LastMaxDispMm { get; private set; }
     public string LastHitSummary { get; private set; } = "なし";
+    public string LastArmDiag { get; private set; } = "";
 
     private static readonly float[] InflationSteps = [0.30f, 0.60f, 0.85f, 1.00f];
 
@@ -267,19 +273,25 @@ public sealed class SquishSolver
             return;
         }
 
-        // 左右グリッド平滑化ドメイン（各胸＋付け根4cm圏内の固定頂点）
+        // 左右グリッド平滑化ドメイン（各胸＋付け根4cm圏内の固定頂点）＋両胸共有ドメイン（谷間ブリッジの段差防止用）
         var lDomList = new List<int>(nw / 2);
         var rDomList = new List<int>(nw / 2);
+        var bothDomList = new List<int>(nw);
         Vector3 lMinP = lMin - new Vector3(0.04f), lMaxP = lMax + new Vector3(0.04f);
         Vector3 rMinP = rMin - new Vector3(0.04f), rMaxP = rMax + new Vector3(0.04f);
+        Vector3 bMinP = Vector3.Min(lMinP, rMinP), bMaxP = Vector3.Max(lMaxP, rMaxP);
         for (int i = 0; i < nw; i++)
         {
             Vector3 q = _pos0[i];
-            if (_isLeft[i] || (_wAny[i] < 0.02f && InBox(q, lMinP, lMaxP))) lDomList.Add(i);
-            if (_isRight[i] || (_wAny[i] < 0.02f && InBox(q, rMinP, rMaxP))) rDomList.Add(i);
+            bool inL = _isLeft[i] || (_wAny[i] < 0.02f && InBox(q, lMinP, lMaxP));
+            bool inR = _isRight[i] || (_wAny[i] < 0.02f && InBox(q, rMinP, rMaxP));
+            if (inL) lDomList.Add(i);
+            if (inR) rDomList.Add(i);
+            if (_isLeft[i] || _isRight[i] || (_wAny[i] < 0.02f && InBox(q, bMinP, bMaxP))) bothDomList.Add(i);
         }
         int[] lDomain = lDomList.ToArray();
         int[] rDomain = rDomList.ToArray();
+        int[] bothDomain = bothDomList.ToArray();
 
         // 頂点面積と胸中心からの外向き単位ベクトル（乳首の細かい起伏に影響されないバルジ方向）
         ComputeVertexAreas(mesh.WeldedTris, _pos0, _vAreas, nw);
@@ -296,6 +308,12 @@ public sealed class SquishSolver
         Vector3 rRootAnchor = 0.25f * muneRPos + 0.75f * (rMean - muneForward * 0.065f);
         _curLRoot = lRootAnchor;
         _curRRoot = rRootAnchor;
+        // 背中側判定は胸の付け根よりさらに奥（肋骨・背骨ライン）基準にして、
+        // 体側で胸の横を挟む上腕・肘の判定が「背中側扱い」で消えるのを防ぐ
+        _curChestBack = 0.5f * (muneLPos + muneRPos) - muneForward * 0.065f;
+        _curMidOrigin = midOrigin;
+        _curMuneLeft = muneLeft;
+        _curMuneUp = muneUp;
         _curMuneFwd = muneForward;
         Array.Clear(_radialOut, 0, nw);
         for (int i = 0; i < nw; i++)
@@ -320,7 +338,7 @@ public sealed class SquishSolver
         float smoothSigma = Math.Clamp(p.SmoothSigmaMm * 0.001f, 0.007f, 0.032f);
         float strength = Math.Clamp(p.Strength <= 0f ? 0f : p.Strength, 0f, 1.2f);
         float legScale = Math.Clamp(p.LegRadiusScale <= 0f ? 1.00f : p.LegRadiusScale, 0.45f, 1.35f);
-        float armScale = Math.Clamp(p.ArmRadiusScale <= 0f ? 0.75f : p.ArmRadiusScale, 0.35f, 1.25f);
+        float armScale = Math.Clamp(p.ArmRadiusScale <= 0f ? 0.95f : p.ArmRadiusScale, 0.35f, 1.45f);
         float handScale = Math.Clamp(p.HandRadiusScale <= 0f ? 1.00f : p.HandRadiusScale, 0.55f, 1.50f);
         float maxDepthM = Math.Clamp((p.MaxDepthMm <= 0f ? 48f : p.MaxDepthMm) * 0.001f, 0.006f, 0.095f);
 
@@ -344,6 +362,50 @@ public sealed class SquishSolver
                 int i = active[k];
                 if (_isLeft[i]) _pos[i] = _pos0[i] + _dispSmoothL[i] * _wAny[i];
                 else if (_isRight[i]) _pos[i] = _pos0[i] + _dispSmoothR[i] * _wAny[i];
+            }
+        }
+
+        // 2スケール弾性連動：
+        // ① 胸全体への広域伝達（上半分だけ深く押されて下半分が棚のように突き出る現象を防止）
+        // ② 谷間ブリッジの両胸共有奥行き連動（両前腕の隙間の谷間だけ 0mm で尖って飛び出る現象を根絶）
+        void ApplyBroadElasticCoupling(float broadSigma, float freeBlend, float cleavageBlend)
+        {
+            for (int i = 0; i < nw; i++) _disp[i] = _pos[i] - _pos0[i];
+            _smootherL.SmoothDisp(_pos0, _disp, _dispSmoothL, lDomain, broadSigma);
+            _smootherR.SmoothDisp(_pos0, _disp, _dispSmoothR, rDomain, broadSigma);
+            _smootherAll.SmoothDisp(_pos0, _disp, _dispSmooth, bothDomain, broadSigma * 0.90f);
+
+            for (int k = 0; k < active.Length; k++)
+            {
+                int i = active[k];
+                Vector3 curD = _disp[i];
+                Vector3 broadD = (_isLeft[i] ? _dispSmoothL[i] : _dispSmoothR[i]) * _wAny[i];
+
+                // 直接押されていない周囲の肉ほど広域弾性に追従し、胸全体がひとつの柔らかい塊として動く
+                float contactF = Math.Clamp(_stepDepth[i] / 0.008f, 0f, 1f);
+                float blend = freeBlend * (1f - 0.80f * contactF);
+                Vector3 outD = Vector3.Lerp(curD, broadD, blend);
+
+                // 谷間中央 (|X| < 6.8cm) は左右の奥行き (muneForward) と上下 (muneUp) を両胸で共有して
+                // 両腕のすき間の谷間だけが取り残されて角（^）のように飛び出るのを防ぐ
+                // （左右方向 muneLeft は独立維持するので、太ももの寄せや谷間の押し合いは崩れない）
+                float clvDist = MathF.Abs(Vector3.Dot(_pos0[i] - midOrigin, muneLeft));
+                float clvW = (1f - Smoothstep(0.012f, 0.068f, clvDist)) * cleavageBlend;
+                if (clvW > 0.005f)
+                {
+                    Vector3 allD = _dispSmooth[i] * _wAny[i];
+                    float curF = Vector3.Dot(outD, muneForward);
+                    float allF = Vector3.Dot(allD, muneForward);
+                    // 奥方向 (-muneForward) に引っ張られる方向のみ強く共有（前に飛び出させない）
+                    if (allF < curF)
+                        outD += muneForward * ((allF - curF) * clvW);
+
+                    float curU = Vector3.Dot(outD, muneUp);
+                    float allU = Vector3.Dot(allD, muneUp);
+                    outD += muneUp * ((allU - curU) * (clvW * 0.65f));
+                }
+
+                _pos[i] = _pos0[i] + outD;
             }
         }
 
@@ -420,6 +482,8 @@ public sealed class SquishSolver
             ApplyCleavage(0.0008f);
 
             SmoothBreastDisp(smoothSigma * 1.15f);
+            if (si == InflationSteps.Length - 1)
+                ApplyBroadElasticCoupling(0.048f, freeBlend: 0.22f, cleavageBlend: 0.40f);
 
             ProjectColliders(nearColliders, active, infl, legScale, armScale, handScale, legMargin, armMargin, handMargin, 0.022f, recordNormal: false);
             ApplyManualSpheres(infl, recordNormal: false);
@@ -488,11 +552,14 @@ public sealed class SquishSolver
             }
         }
 
-        // 仕上げの軽い表面クランプ
+        // 仕上げの軽い表面クランプ＋境界の微小段差・乳輪の波打ちを完全に滑らかにする最終ポリッシュ
         var finalHits = new List<string>();
+        Array.Clear(_stepDepth, 0, nw);
         ProjectColliders(nearColliders, active, 1.0f, legScale, armScale, handScale, legMargin * 0.85f, armMargin * 0.85f, handMargin * 0.85f, 0.012f, recordNormal: false, finalHits);
         ApplyManualSpheres(1.0f, recordNormal: false);
         ApplyCleavage(0.0005f);
+        ApplyBroadElasticCoupling(0.046f, freeBlend: 0.16f, cleavageBlend: 0.30f);
+        SmoothBreastDisp(MathF.Max(smoothSigma * 0.45f, 0.009f));
         var showHits = hitParts.Count > 0 ? hitParts : finalHits;
         LastHitSummary = showHits.Count > 0 ? string.Join(", ", showHits) : (anyManual ? "手動玉のみ" : "谷間/なし");
 
@@ -510,16 +577,23 @@ public sealed class SquishSolver
             }
         }
 
-        // 元の頂点配列へ展開＋統計
+        // 元の頂点配列へ展開＋統計（各頂点の元座標 curSkinnedPos[i] に純粋な変位量だけを加算し、
+        // 変位ゼロの頂点が溶接平均で勝手に引き寄せられる現象を完全に防ぐ）
         float maxDisp = 0f;
+        Vector3 maxDispVec = Vector3.Zero;
         for (int i = 0; i < vc; i++)
         {
             int wi = mesh.OrigToWeld[i];
-            outDefPos[i] = _pos[wi];
+            Vector3 dv = _pos[wi] - _pos0[wi];
+            outDefPos[i] = curSkinnedPos[i] + dv;
             if (_wAny[wi] > 0.01f)
             {
-                float dm = Vector3.Distance(_pos[wi], _pos0[wi]);
-                if (dm > maxDisp) maxDisp = dm;
+                float dm = dv.Length();
+                if (dm > maxDisp)
+                {
+                    maxDisp = dm;
+                    maxDispVec = dv;
+                }
             }
         }
 
@@ -528,6 +602,22 @@ public sealed class SquishSolver
 
         LastContactVerts = contactCount;
         LastMaxDispMm = maxDisp * 1000f;
+        var diagParts = new List<string>(4);
+        foreach (var c in nearColliders)
+        {
+            if (c.IsFine || c.IsLeg || c.SegRadius.Length == 0) continue;
+            float srMin = float.MaxValue, srMax = 0f;
+            for (int r = 0; r < c.SegRadius.Length; r++)
+            {
+                if (c.SegRadius[r] < srMin) srMin = c.SegRadius[r];
+                if (c.SegRadius[r] > srMax) srMax = c.SegRadius[r];
+            }
+            diagParts.Add($"{c.Name}:R={srMin * armScale * 100f:F1}-{srMax * armScale * 100f:F1}cm");
+        }
+        float dL = Vector3.Dot(maxDispVec, muneLeft) * 1000f;
+        float dU = Vector3.Dot(maxDispVec, muneUp) * 1000f;
+        float dF = Vector3.Dot(maxDispVec, muneForward) * 1000f;
+        LastArmDiag = $"maxD=(L:{dL:+0.0;-0.0}, U:{dU:+0.0;-0.0}, F:{dF:+0.0;-0.0})mm | {string.Join(" ", diagParts)}";
     }
 
     private void ApplySideBulge(int[] active, bool isLeftSide, float bulgeRatio)
@@ -569,6 +659,7 @@ public sealed class SquishSolver
         _hash3D.Build(hitArr, hitArr.Length, cellSize: 0.055f);
 
         float denom = 0f;
+        int sideTotal = 0;
         var freeIdx = new List<int>(active.Length / 2);
         var freeW = new List<float>(active.Length / 2);
         Span<int> nnIdx = stackalloc int[1];
@@ -578,22 +669,31 @@ public sealed class SquishSolver
         {
             int i = active[k];
             if (isLeftSide ? !_isLeft[i] : !_isRight[i]) continue;
+            sideTotal++;
             if (_isContact[i]) continue;
             float sw = isLeftSide ? _wl[i] : _wr[i];
             if (sw <= 0.12f) continue;
 
-            int f = _hash3D.QueryKNearest(_pos[i], 0.10f, 1, nnIdx, nnD2);
-            float dHit = f > 0 ? MathF.Sqrt(nnD2[0]) : 0.10f;
-            float edgeRise = Smoothstep(0f, 0.016f, dHit);
-            float falloff = edgeRise * (0.35f + 0.65f * MathF.Exp(-((dHit / 0.060f) * (dHit / 0.060f))));
-            float bw = falloff * sw;
+            // 胸骨・谷間の中央ラインは骨格に固定されており大きく前方へ飛び出せないため、中央付近のバルジを抑える
+            float clvDist = MathF.Abs(Vector3.Dot(_pos0[i] - _curMidOrigin, _curMuneLeft));
+            float clvDamp = Smoothstep(0.018f, 0.058f, clvDist);
+            if (clvDamp <= 0.01f) continue;
+
+            int f = _hash3D.QueryKNearest(_pos[i], 0.12f, 1, nnIdx, nnD2);
+            float dHit = f > 0 ? MathF.Sqrt(nnD2[0]) : 0.12f;
+            float edgeRise = Smoothstep(0f, 0.022f, dHit);
+            float falloff = edgeRise * (0.45f + 0.55f * MathF.Exp(-((dHit / 0.090f) * (dHit / 0.090f))));
+            float bw = falloff * sw * clvDamp;
             denom += bw * _vAreas[i];
             freeIdx.Add(i);
             freeW.Add(bw);
         }
 
         if (denom < 1e-8f) return;
-        float amp = MathF.Min((pushedV * bulgeRatio) / denom, 0.022f);
+        // 胸の広い面積が押されたとき（両前腕が胸全体を押す等）に非接触部分だけ風船のように飛び出るのを抑える
+        float contactFrac = sideTotal > 0 ? (float)hitCnt / sideTotal : 0f;
+        float areaAtten = 1f - 0.55f * Smoothstep(0.10f, 0.42f, contactFrac);
+        float amp = MathF.Min((pushedV * bulgeRatio * areaAtten) / denom, 0.013f);
 
         for (int k = 0; k < freeIdx.Count; k++)
         {
@@ -783,37 +883,115 @@ public sealed class SquishSolver
                             float u = Math.Clamp(Vector3.Dot(p - axA, axAB) / axLenSq, 0f, 1f);
                             Vector3 cPt = axA + axAB * u;
 
-                            // 胸の付け根より背中側にある腕は胸と無関係なのでスキップ（太ももは全方位OK）
-                            if (c.IsLeg || Vector3.Dot(cPt - root, _curMuneFwd) > -0.025f)
+                            // 背骨より完全に背中側へ回した腕だけスキップ（体側の上腕・肘や太ももはしっかり当てる）
+                            if (c.IsLeg || Vector3.Dot(cPt - _curChestBack, _curMuneFwd) > -0.025f)
                             {
-                                Vector3 toArm = cPt - root;
+                                // 押し込み基準点 (anchor):
+                                // ・太もも/脚 (IsLeg): 実績のある胸付け根 root をそのまま使用
+                                // ・腕 (!IsLeg): 腕が胸の前〜上にあるときに低い root を基準にすると、
+                                //   押し込みが「下＆外側」へ大きく傾いて胸が横に弾け・谷間が尖って飛び出るため、
+                                //   腕と同じ高さ・内側クランプした肋骨面 (ribPt) を基準にして素直に「奥（または横から内側）」へへこませる！
+                                Vector3 anchor = root;
+                                if (!c.IsLeg)
+                                {
+                                    Vector3 outSide = _isLeft[vi] ? _curMuneLeft : -_curMuneLeft;
+                                    float rootOut = Vector3.Dot(root - _curMidOrigin, outSide);
+                                    float cPtOut = Vector3.Dot(cPt - _curMidOrigin, outSide);
+                                    // 腕が胸より内側（谷間・顎の前など）にあるときは水平押しを外向きに傾けず奥方向へ素直に押す
+                                    float ancOut = MathF.Min(rootOut, cPtOut);
+
+                                    float rootUp = Vector3.Dot(root - _curMidOrigin, _curMuneUp);
+                                    float cPtUp = Vector3.Dot(cPt - _curMidOrigin, _curMuneUp);
+                                    // 腕が胸より上にあるときは高さをほぼ腕に揃えて下向きえぐれを防ぎ、
+                                    // 腕が下から支えるときは胸側基準を残して自然に持ち上げる
+                                    float upBlend = cPtUp > rootUp ? 0.88f : 0.35f;
+                                    float ancUp = rootUp + (cPtUp - rootUp) * upBlend;
+
+                                    float cPtFwd = Vector3.Dot(cPt - _curMidOrigin, _curMuneFwd);
+                                    float ancFwd = MathF.Min(cPtFwd - 0.035f, Vector3.Dot(_curChestBack - _curMidOrigin, _curMuneFwd) + 0.025f);
+                                    anchor = _curMidOrigin + outSide * ancOut + _curMuneUp * ancUp + _curMuneFwd * ancFwd;
+                                }
+
+                                Vector3 toArm = cPt - anchor;
                                 float toArmLen = toArm.Length();
                                 if (toArmLen > 1e-5f)
                                 {
                                     Vector3 armOut = toArm / toArmLen;
                                     Vector3 rel = p - cPt;
-                                    float hOut = Vector3.Dot(rel, armOut);
-                                    Vector3 perp = rel - armOut * hOut;
-                                    float dPerpSq = perp.LengthSquared();
-
                                     float segR = MathF.Max(SampleSegRadius(c.SegRadius, u) * tubeScale + margin, 0.002f);
-                                    if (dPerpSq < segR * segR && hOut < c.MaxRayDepth)
+
+                                    if (c.IsLeg)
                                     {
-                                        float halfThick = MathF.Sqrt(MathF.Max(0f, segR * segR - dPerpSq));
-                                        float pen = hOut + halfThick;
-                                        if (pen > 0f && pen < c.MaxRayDepth + segR)
+                                        // 太もも・すね：実績のある軸方向押し戻し（M字開脚等で検証済み）
+                                        float hOut = Vector3.Dot(rel, armOut);
+                                        Vector3 perp = rel - armOut * hOut;
+                                        float dPerpSq = perp.LengthSquared();
+                                        if (dPerpSq < segR * segR && hOut < c.MaxRayDepth)
                                         {
-                                            Vector3 sideAway = dPerpSq > 1e-10f ? (perp / MathF.Sqrt(dPerpSq)) : Vector3.Zero;
-                                            float sideRatio = MathF.Sqrt(dPerpSq) / MathF.Max(segR, 1e-4f);
-                                            Vector3 nIn = (-armOut) * 0.88f + sideAway * (0.20f * sideRatio);
+                                            float dPerp = MathF.Sqrt(dPerpSq);
+                                            float halfThick = MathF.Sqrt(MathF.Max(0f, segR * segR - dPerpSq));
+                                            float pen = hOut + halfThick;
+                                            if (pen > 0f && pen < c.MaxRayDepth + segR)
+                                            {
+                                                Vector3 sideAway = dPerp > 1e-5f ? (perp / dPerp) : Vector3.Zero;
+                                                float sideRatio = dPerp / MathF.Max(segR, 1e-4f);
+                                                Vector3 nIn = (-armOut) * 0.90f + sideAway * (0.16f * sideRatio);
+                                                if (nIn.LengthSquared() > 1e-8f) nIn = Vector3.Normalize(nIn);
+
+                                                float pm = MathF.Min(pen, maxStep) * _mobW[vi];
+                                                _pos[vi] += nIn * pm;
+                                                p = _pos[vi];
+                                                _stepDepth[vi] += pm;
+                                                if (recordNormal) _hitNrm[vi] += nIn * pm;
+                                                localHits++;
+                                            }
+                                        }
+                                    }
+                                    else
+                                    {
+                                        // 腕（上腕・前腕）：本当に腕の立体 (dist < segR) へ食い込んでいる頂点だけを
+                                        // 全周囲 360° で一切ジャンプ・段差が出ない完全連続な方向と深さで滑らかに押し出す！
+                                        // （境界での方向反転による乳輪のギザギザ・波打ちを根絶）
+                                        float distSq = rel.LengthSquared();
+                                        if (distSq < segR * segR)
+                                        {
+                                            float dist = MathF.Sqrt(distSq);
+                                            float hOut = Vector3.Dot(rel, armOut);
+                                            Vector3 perp = rel - armOut * hOut;
+                                            float dPerpSq = perp.LengthSquared();
+                                            float dPerp = MathF.Sqrt(dPerpSq);
+                                            float halfThick = MathF.Sqrt(MathF.Max(0f, segR * segR - dPerpSq));
+
+                                            // 表側方向 (+armOut) への押し出し成分を持たない連続法線を作り、
+                                            // 腕の奥側 (hOut <= 0) から表側食い込み (hOut > 0) まで滑らかにブレンド
+                                            float backT = Smoothstep(-0.35f * segR, 0.35f * segR, hOut);
+                                            Vector3 radialDir = dist > 1e-5f ? (rel / dist) : -armOut;
+                                            float radOut = Vector3.Dot(radialDir, armOut);
+                                            if (radOut > 0f) radialDir -= armOut * radOut;
+                                            radialDir = radialDir.LengthSquared() > 1e-6f ? Vector3.Normalize(radialDir) : -armOut;
+
+                                            Vector3 sideAway = dPerp > 1e-5f ? (perp / dPerp) : Vector3.Zero;
+                                            Vector3 backDir = (-armOut) * 0.90f + sideAway * (0.18f * (dPerp / MathF.Max(segR, 1e-4f)));
+                                            if (backDir.LengthSquared() > 1e-8f) backDir = Vector3.Normalize(backDir);
+
+                                            Vector3 nIn = Vector3.Lerp(radialDir, backDir, backT);
                                             if (nIn.LengthSquared() > 1e-8f) nIn = Vector3.Normalize(nIn);
 
-                                            float pm = MathF.Min(pen, maxStep) * _mobW[vi];
-                                            _pos[vi] += nIn * pm;
-                                            p = _pos[vi];
-                                            _stepDepth[vi] += pm;
-                                            if (recordNormal) _hitNrm[vi] += nIn * pm;
-                                            localHits++;
+                                            // 円柱外周 (dist -> segR) で必ず 0mm へ滑らかに落ちるよう rimFade を掛けて崖ゼロ化
+                                            float penRadial = segR - dist;
+                                            float rimFade = Smoothstep(0f, 0.30f * segR, penRadial);
+                                            float penBack = MathF.Min(hOut + halfThick, segR * 1.35f) * rimFade;
+                                            float pen = penRadial * (1f - backT) + penBack * backT;
+
+                                            if (pen > 0f)
+                                            {
+                                                float pm = MathF.Min(pen, maxStep) * _mobW[vi];
+                                                _pos[vi] += nIn * pm;
+                                                p = _pos[vi];
+                                                _stepDepth[vi] += pm;
+                                                if (recordNormal) _hitNrm[vi] += nIn * pm;
+                                                localHits++;
+                                            }
                                         }
                                     }
                                 }
@@ -842,16 +1020,20 @@ public sealed class SquishSolver
                         if (n.LengthSquared() < 1e-8f) continue;
                         n = Vector3.Normalize(n);
 
-                        // 対向面チェック（腕の外側面への誤吸着を防止）
-                        if (Vector3.Dot(n, _radialOut[vi]) >= 0.25f) continue;
+                        // 対向面チェック（腕・脚の外側面への誤吸着を防止）
+                        if (Vector3.Dot(n, _radialOut[vi]) >= 0.15f) continue;
 
                         float sd = Vector3.Dot(p - q, n);
                         float pen3 = margin - sd;
                         if (pen3 <= 0f) continue;
 
+                        // 実際に腕・脚の断面半径より内側へ入っている頂点だけ押し出す
+                        // （外側の頂点が近傍の接平面の裏側にあるせいで前方・谷間側へ飛び出すバグを根絶！）
                         float rp = Vector3.Distance(p, core);
                         float rq = Vector3.Distance(q, core);
-                        if (sd >= margin && rp >= rq + margin) continue;
+                        float radialPen = (rq + margin) - rp;
+                        if (radialPen <= 0f) continue;
+                        pen3 = MathF.Min(pen3, radialPen);
 
                         float pm3 = MathF.Min(pen3, maxStep) * _mobW[vi];
                         _pos[vi] += n * pm3;

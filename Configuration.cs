@@ -12,6 +12,9 @@ public sealed class Configuration : IPluginConfiguration
 {
     public int Version { get; set; } = 1;
 
+    // UI 言語設定 ("auto"=Dalamud言語に自動追従, "ja"=日本語, "en"=English)
+    public string UiLanguage { get; set; } = "auto";
+
     // 基本スライダー
     public float Strength { get; set; } = 0.85f;
     public float SmoothSigmaMm { get; set; } = 17.0f;
@@ -20,7 +23,7 @@ public sealed class Configuration : IPluginConfiguration
     // 部位別の細かい調整
     public float LegRadiusScale { get; set; } = 1.00f;
     public float LegMarginMm { get; set; } = 0.5f;
-    public float ArmRadiusScale { get; set; } = 0.75f;
+    public float ArmRadiusScale { get; set; } = 0.85f;
     public float ArmMarginMm { get; set; } = 0.0f;
     public float HandRadiusScale { get; set; } = 1.00f;
     public float HandMarginMm { get; set; } = 0.8f;
@@ -143,8 +146,8 @@ public sealed class Configuration : IPluginConfiguration
                 BulgeRatio = 0.95f;
                 LegRadiusScale = 0.98f;
                 LegMarginMm = 0.0f;
-                ArmRadiusScale = 0.70f;
-                ArmMarginMm = -1.0f;
+                ArmRadiusScale = 0.90f;
+                ArmMarginMm = 0.0f;
                 HandRadiusScale = 0.95f;
                 HandMarginMm = 0.5f;
                 MaxDepthMm = 42.0f;
@@ -156,24 +159,24 @@ public sealed class Configuration : IPluginConfiguration
                 BulgeRatio = 0.70f;
                 LegRadiusScale = 1.05f;
                 LegMarginMm = 1.0f;
-                ArmRadiusScale = 0.85f;
-                ArmMarginMm = 0.5f;
+                ArmRadiusScale = 1.05f;
+                ArmMarginMm = 1.0f;
                 HandRadiusScale = 1.12f;
                 HandMarginMm = 1.5f;
                 MaxDepthMm = 55.0f;
                 CleavagePush = 0.95f;
                 break;
             case 3: // ひかえめ（軽く触れるだけ・崩れ防止）
-                Strength = 0.50f;
+                Strength = 0.60f;
                 SmoothSigmaMm = 20.0f;
                 BulgeRatio = 0.55f;
-                LegRadiusScale = 0.90f;
-                LegMarginMm = -2.0f;
-                ArmRadiusScale = 0.65f;
-                ArmMarginMm = -2.5f;
-                HandRadiusScale = 0.88f;
+                LegRadiusScale = 0.92f;
+                LegMarginMm = -1.5f;
+                ArmRadiusScale = 0.85f;
+                ArmMarginMm = -0.5f;
+                HandRadiusScale = 0.90f;
                 HandMarginMm = -0.5f;
-                MaxDepthMm = 28.0f;
+                MaxDepthMm = 35.0f;
                 CleavagePush = 0.65f;
                 break;
             default: // 0: 標準バランス
@@ -182,7 +185,7 @@ public sealed class Configuration : IPluginConfiguration
                 BulgeRatio = 0.80f;
                 LegRadiusScale = 1.00f;
                 LegMarginMm = 0.5f;
-                ArmRadiusScale = 0.75f;
+                ArmRadiusScale = 0.85f;
                 ArmMarginMm = 0.0f;
                 HandRadiusScale = 1.00f;
                 HandMarginMm = 0.8f;

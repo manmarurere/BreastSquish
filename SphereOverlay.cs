@@ -82,8 +82,8 @@ public sealed class SphereOverlay
         }
     }
 
-    /// <summary>自動判定コライダー（手・腕・脚）の3D境界ボックスと押し込み方向矢印を描画する（確認用）。</summary>
-    public void DrawColliderDebug(Matrix4x4 targetWorld, ColliderPart c)
+    /// <summary>自動判定コライダー（手・腕・脚）の3D境界ボックスと実測カプセル径リングを描画する（確認用）。</summary>
+    public void DrawColliderDebug(Matrix4x4 targetWorld, ColliderPart c, float legRadScale = 1f, float armRadScale = 1f)
     {
         var dl = ImGui.GetBackgroundDrawList();
         uint col = c.IsFine ? 0xCC44FF88u : 0x8844AAFFu;
@@ -115,7 +115,7 @@ public sealed class SphereOverlay
                 dl.AddCircleFilled(scC, 3.5f, 0xFF44FF88u);
         }
 
-        // 腕・脚の骨芯カプセル線分も太線で描画して位置を一目で確認可能に
+        // 腕・脚の骨芯カプセル線分＋実測半径リングを描画して、実際の腕とのズレ・太さを一目で確認可能に
         if (!c.IsFine && c.SegRadius.Length > 0)
         {
             Vector3 aW = Vector3.Transform(c.AxisA, targetWorld);
@@ -125,6 +125,26 @@ public sealed class SphereOverlay
                 dl.AddLine(sa, sb, 0xFF33AAFFu, 3.0f);
                 dl.AddCircleFilled(sa, 3.5f, 0xFF33AAFFu);
                 dl.AddCircleFilled(sb, 3.5f, 0xFF33AAFFu);
+            }
+
+            Vector3 ab = c.AxisB - c.AxisA;
+            if (ab.LengthSquared() > 1e-6f)
+            {
+                Vector3 dir = Vector3.Normalize(ab);
+                Vector3 refV = MathF.Abs(dir.Y) < 0.9f ? Vector3.UnitY : Vector3.UnitX;
+                Vector3 uAx = Vector3.Normalize(Vector3.Cross(dir, refV));
+                Vector3 vAx = Vector3.Normalize(Vector3.Cross(dir, uAx));
+                float scale = c.IsLeg ? legRadScale : armRadScale;
+                uint ringCol = c.IsLeg ? 0xAAFFAA33u : 0xDD33FFFFu;
+                foreach (float t in (float[])[0.2f, 0.5f, 0.8f])
+                {
+                    int bi = Math.Clamp((int)(t * c.SegRadius.Length), 0, c.SegRadius.Length - 1);
+                    float r = c.SegRadius[bi] * scale;
+                    Vector3 ptW = Vector3.Transform(c.AxisA + ab * t, targetWorld);
+                    Vector3 uW = Vector3.TransformNormal(uAx * r, targetWorld);
+                    Vector3 vW = Vector3.TransformNormal(vAx * r, targetWorld);
+                    DrawCircle3D(dl, ptW, uW, vW, ringCol, 1.8f);
+                }
             }
         }
     }
